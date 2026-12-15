@@ -10,7 +10,7 @@ using StaticArrays
 # 21.5*cos(pi/6)=18.620 mm。R_DRIVE 不是卷盘半径。
 const N_SEGMENTS = 2
 const N_LINKS = 6
-const L_ACTUATOR = 23.0
+const L_ACTUATOR = 66.0
 const L_LINK = 39.5
 const R_DRIVE = 21.5 * cos(pi / 6)
 const BEND_SIGN = -1.0 # 正向收绳固定采用另一侧弯曲；弯曲幅值只允许非负

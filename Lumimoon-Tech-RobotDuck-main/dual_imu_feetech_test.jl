@@ -874,24 +874,35 @@ function make_two_segment_feedback_plot(; first_target_deg::Real=0.0,
                             imu_quaternions === nothing ? nothing :
             ntuple(section -> imu_world_alignment[][section] *
                               imu_rotation(imu_quaternions[section]), 2)
-        fit = fit_override !== nothing ? fit_override :
-              imu_sensor_frames === nothing ? nothing :
+        raw_fit = fit_override !== nothing ? fit_override :
+                  imu_sensor_frames === nothing ? nothing :
             fit_pcc_fixed_axial(
                 ntuple(section -> imu_sensor_frames[section] *
                                   transpose(sensor_to_model_axes(section)), 2),
                 ntuple(section -> imu_world_alignment[][section] * [0., 0., 1.], 2),
                 active_circle_state[].base_z_offset, fitted_parameters[], axial)
-        if fit !== nothing
-            candidate = [fit.bend..., fit.axial...]
+        fit = raw_fit
+        if raw_fit !== nothing
+            candidate = [raw_fit.bend..., raw_fit.axial...]
             if fit_override === nothing &&
                !accept_fit_sample!(pending_fit, fitted_parameters[], candidate)
                 rejected_fit_samples[] += 1
                 return nothing
             end
             fitted_parameters[] = candidate
+            if fit_override === nothing
+                # fit_pcc_fixed_axial works in a local one-sided coordinate and
+                # therefore reports a positive bend magnitude even when that
+                # section's physical bending side is -1.  Reference bends use
+                # the signed bend_sides convention, so expose the IMU estimate
+                # in the same convention for plotting and closed-loop control.
+                sides = active_circle_state[].bend_sides
+                fit = merge(raw_fit, (bend=ntuple(i ->
+                    sides[i] * abs(raw_fit.bend[i]), 2),))
+            end
             if render
                 target_parameters = [reference_bends..., reference_axial...]
-                measured_parameters = fitted_parameters[]
+                measured_parameters = [fit.bend..., fit.axial...]
                 parameter_errors = target_parameters .- measured_parameters
                 motor_signs = (sign(bend_deg_per_tick[1]), sign(bend_deg_per_tick[2]),
                                axial_signs[1], axial_signs[2])
