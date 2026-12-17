@@ -506,18 +506,21 @@ end
 mutable struct IMUQuaternionFilter
     filtered::Union{Nothing,Vector{Float64}}
     last_good::Union{Nothing,Vector{Float64}}
+    pending::Union{Nothing,Vector{Float64}}
     last_good_time::Float64
     last_filter_time::Float64
     rejected::Int
 end
-IMUQuaternionFilter() = IMUQuaternionFilter(nothing, nothing, -Inf, -Inf, 0)
+IMUQuaternionFilter() = IMUQuaternionFilter(nothing, nothing, nothing, -Inf, -Inf, 0)
 
 function filter_imu_quaternion!(filter::IMUQuaternionFilter, q, now::Real;
-                                tau_s::Real=0.03, spike_margin_deg::Real=15.0,
-                                max_rate_deg_s::Real=1000.0,
+                                tau_s::Real=0.03, spike_margin_deg::Real=10.0,
+                                max_rate_deg_s::Real=250.0,
                                 stale_timeout_s::Real=0.5)
     qn = Float64.(q)
-    qn ./= sqrt(sum(abs2, qn))
+    norm_q = sqrt(sum(abs2, qn))
+    isfinite(norm_q) && norm_q > 0 || error("IMU 四元数无效")
+    qn ./= norm_q
     if filter.last_good === nothing
         filter.filtered = copy(qn)
         filter.last_good = copy(qn)
@@ -527,13 +530,19 @@ function filter_imu_quaternion!(filter::IMUQuaternionFilter, q, now::Real;
     end
     elapsed_good = max(Float64(now) - filter.last_good_time, 0.0)
     separation_deg = rad2deg(2 * acos(clamp(abs(sum(qn .* filter.last_good)), 0.0, 1.0)))
-    # 单帧阈值至多按 50 ms 运动放宽；否则持续坏帧会因等待时间变长而被误收。
-    if separation_deg > spike_margin_deg + max_rate_deg_s * min(elapsed_good, 0.05)
-        filter.rejected += 1
-        elapsed_good > stale_timeout_s &&
-            error("IMU 连续 $(round(elapsed_good; digits=2)) 秒出现姿态突变；停止闭环")
-        return filter.filtered, false
+    # 固定 10° 单帧阈值；连续两帧相近时允许真实的快速姿态变化。
+    if separation_deg > spike_margin_deg
+        pending_distance = filter.pending === nothing ? Inf :
+            rad2deg(2 * acos(clamp(abs(sum(qn .* filter.pending)), 0.0, 1.0)))
+        if pending_distance > 5.0
+            filter.pending = copy(qn)
+            filter.rejected += 1
+            elapsed_good > stale_timeout_s &&
+                error("IMU 连续 $(round(elapsed_good; digits=2)) 秒出现姿态突变；停止闭环")
+            return filter.filtered, false
+        end
     end
+    filter.pending = nothing
     sum(qn .* filter.filtered) < 0 && (qn .*= -1)
     dt = max(Float64(now) - filter.last_filter_time, 0.0)
     alpha = tau_s == 0 ? 1.0 : 1 - exp(-dt / tau_s)
@@ -1574,8 +1583,8 @@ function dual_imu_feedback!(sp, cal1, cal2;
                             speed_rpm=(20.0, 20.0),
                             kp=(0.8, 0.8), ki=(0.03, 0.03), kd=(0.08, 0.08),
                             imu_filter_tau_s::Real=0.03,
-                            imu_spike_margin_deg::Real=15.0,
-                            imu_max_rate_deg_s::Real=1000.0,
+                            imu_spike_margin_deg::Real=10.0,
+                            imu_max_rate_deg_s::Real=250.0,
                             imu_stale_timeout_s::Real=0.5,
                             derivative_filter_s::Real=0.1,
                             max_error_growth_deg::Real=15.0,
@@ -1907,8 +1916,8 @@ function dual_imu_feedback!(sp, cal1, cal2;
                         500 <= pulse <= 2500 || error("第 $(i) 段轴向目标超出 500～2500")
                         if pulse != axial_pulses[i] && state[] == running
                             axial_servo_position!(sp, i, pulse;
-                                                  move_ms=home_mode[] ? max(1500, axial_manual_move_ms) : axial_manual_move_ms,
-                                                  timeout=0.5, verbose=false)
+                                move_ms=home_mode[] ? max(1500, axial_manual_move_ms) : axial_manual_move_ms,
+                                timeout=0.5, verbose=false)
                             axial_pulses[i] = pulse
                         end
                     end
@@ -2615,6 +2624,7 @@ function pcc_imu_manual_fit_test!(sp;
                 for filter in filters
                     filter.filtered = nothing
                     filter.last_good = nothing
+                    filter.pending = nothing
                 end
             end
             status[] = "正在读取 IMU 并自动建立拟合零位；尚未发送运动目标"

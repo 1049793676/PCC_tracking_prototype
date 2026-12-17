@@ -164,8 +164,8 @@ function compute_trajectory(; n_steps::Integer=N_STEPS, shape::Symbol=:rectangle
     # 总臂长约 520 mm，因此基座安装基准取 [0,0,-150] mm，保证路径可达。
     base_z_offset = -150.0
     initial_controls = zeros(2N_SEGMENTS)
-    target_y = 300.0
-    center_x, center_z = 0.0, -400.0
+    target_y = 350.0
+    center_x, center_z = 0.0, -500.0
     half_x, half_z = 60.0, 60.0
     shape_trajectory = if shape == :rectangle
         p1 = Point3f(center_x-half_x, target_y, center_z-half_z)

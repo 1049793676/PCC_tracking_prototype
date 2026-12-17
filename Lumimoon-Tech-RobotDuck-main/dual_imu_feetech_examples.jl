@@ -29,15 +29,15 @@ dual_tracking = dual_imu_feedback!(controller, first_calibration, second_calibra
 # PCC 圆轨迹参考不打开串口、不驱动电机；窗口内也能选择矩形轨迹。
 # 两种轨迹均用 15 秒从直态到起点，停留 2 秒，再用 60 秒跟踪形状。
 # 目标角使用连续速度插值；矩形在角点减速到零再转向，圆形平滑启停。
-circle_reference = make_circle_reference()
+circle_reference = make_circle_reference(bend_sides=(-1, -1))
 
 # 实时绘图版本：窗口中可选圆形、矩形或输入两段固定角度；也可结束、紧急停止和回中回直。
 # 固定角度控制与回中回直可直接启动；圆形、矩形跟踪前需在直态记录四元数。
-circle_tracking = pcc_circle_feedback!(controller, first_calibration, second_calibration; circle_reference, axial_signs=(1, 1), speed_rpm=(100.0, 20.0), max_step_ticks=(800, 800), max_excursion_ticks=7*TICKS_PER_TURN, kp=(0.16, 0.2), ki=(0.001, 0.001), kd=(0.001, 0.001), loop_pause=0.02)
+circle_tracking = pcc_circle_feedback!(controller, first_calibration, second_calibration; circle_reference, axial_signs=(1, 1), speed_rpm=(50.0, 20.0), max_step_ticks=(800, 800), max_excursion_ticks=7*TICKS_PER_TURN, kp=(0.26, 0.2), ki=(0.015, 0.008), kd=(0.003, 0.003), loop_pause=0.02, axial_manual_move_ms=90)
 
 # 离线绘图版本：轨迹跟踪时只采样与控制，结束后在同一窗口一次性绘制结果。
 # 与上面的实时版本二选一，不要同时启动两个窗口。
-offline_circle_tracking = pcc_circle_feedback_offline!(controller, first_calibration, second_calibration; circle_reference, axial_signs=(1, 1), speed_rpm=(100.0, 50.0), max_step_ticks=(800, 800), max_excursion_ticks=7*TICKS_PER_TURN, kp=(0.16, 0.2), ki=(0.001, 0.001), kd=(0.001, 0.001), loop_pause=0.02)
+offline_circle_tracking = pcc_circle_feedback_offline!(controller, first_calibration, second_calibration; circle_reference, axial_signs=(1, 1), speed_rpm=(20.0, 20.0), max_step_ticks=(100, 100), max_excursion_ticks=7*TICKS_PER_TURN, kp=(0.22, 0.18), ki=(0.01, 0.008), kd=(0.005, 0.003), loop_pause=0.02)
 
 # 测试结束后关闭 ESP32 USB 串口。
 close(controller)
