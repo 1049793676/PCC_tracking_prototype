@@ -161,6 +161,15 @@ function servo_position!(sp, id::Integer=SERVO_ID; timeout=1.0, verbose::Bool=tr
     position
 end
 
+function servo_position_or_nothing!(sp, id::Integer; timeout=0.5)
+    try
+        servo_position!(sp, id; timeout, verbose=false)
+    catch err
+        occursin("SERVO_TIMEOUT,$(id)", sprint(showerror, err)) || rethrow()
+        nothing
+    end
+end
+
 # 需将本目录最新版 .ino 重新烧录，旧固件没有 M 命令。
 function servo_mode!(sp, id::Integer=SERVO_ID)
     send_line!(sp, "M,$(id)")
@@ -255,7 +264,7 @@ function fresh_imu_pair!(sp; timeout::Real=0.5, max_skew_us::Integer=2_000)
             end
             delete!(latest, delta < 0 ? 1 : 2)
         end
-        sleep(0.005)
+        sleep(0.001)
     end
     error("双 IMU 在 $(timeout) 秒内没有时间接近的新帧")
 end
@@ -1005,6 +1014,7 @@ function make_two_segment_feedback_plot(; first_target_deg::Real=0.0,
     read_button = GM.Button(controls[2, 1], label="读取两段角度")
     start_button = GM.Button(controls[2, 2], label=circle_mode ? "跟踪圆形" : "开始控制")
     rectangle_button = circle_mode ? GM.Button(controls[2, 3], label="跟踪矩形") : nothing
+    wave_circle_button = circle_mode ? GM.Button(controls[4, 1:2], label="跟踪空间波浪圆") : nothing
     angle_button = circle_mode ? GM.Button(controls[2, 4], label="开始角度控制") : nothing
     stop_button = GM.Button(circle_mode ? controls[3, 1] : controls[2, 3],
                             label="结束控制（保持位置）")
@@ -1029,7 +1039,7 @@ function make_two_segment_feedback_plot(; first_target_deg::Real=0.0,
     capture_button = GM.Button(controls[circle_mode ? 9 : 8, 1:4],
                                label="轴向回中 1500 并记录两段直态四元数")
     status = GM.Observable(circle_mode ?
-        "角度控制/回中回直可直接启动；圆形、矩形轨迹须先在直态记录四元数" :
+        "角度控制/回中回直可直接启动；轨迹跟踪须先在直态记录四元数" :
         "待机：输入两段目标角度，先用读取按钮核对两段姿态")
     GM.Label(figure[circle_mode ? 5 : 4, 1:(circle_mode ? 3 : 2)], status)
     readout = GM.Observable("两段角度：尚未读取")
@@ -1095,7 +1105,7 @@ function make_two_segment_feedback_plot(; first_target_deg::Real=0.0,
      set_imu_baseline!,
      rejected_fit_samples,
      target1_box, target2_box, read_button,
-     start_button, rectangle_button, angle_button,
+     start_button, rectangle_button, wave_circle_button, angle_button,
      stop_button, emergency_button, home_button, manual_button, manual_sliders,
      capture_button,
      status, readout,
@@ -1108,7 +1118,7 @@ end
 function pid_position_step(error_deg, measured_rate, dt, integral, gain,
                            position, lower_tick, upper_tick, max_step_ticks,
                            kp, ki, kd)
-    proposed_integral = integral + error_deg * dt
+    proposed_integral = ki == 0 ? 0.0 : integral + error_deg * dt
     function command(candidate_integral)
         effort = kp * error_deg + ki * candidate_integral - kd * measured_rate
         raw_step = effort / gain
@@ -1125,6 +1135,16 @@ function pid_position_step(error_deg, measured_rate, dt, integral, gain,
         return merge(command(integral), (integral=integral,))
     end
     merge(candidate, (integral=proposed_integral,))
+end
+
+# 接近和停留阶段使用较温和的增益；从轨迹起点开始逐渐切换到跟踪增益。
+function pcc_gain_blend(elapsed::Real, track_start_s::Real, blend_s::Real)
+    blend_s > 0 || error("增益过渡时间必须大于零")
+    clamp((elapsed - track_start_s) / blend_s, 0.0, 1.0)
+end
+
+function pcc_blend_gains(approach::NTuple{2,<:Real}, tracking::NTuple{2,<:Real}, weight::Real)
+    ntuple(i -> (1 - weight) * approach[i] + weight * tracking[i], 2)
 end
 
 # target_deg 是以 IMU +X 轴竖直向下为 0° 的有符号 Z 轴弯曲角；行程参数约束总位置。
@@ -1497,10 +1517,11 @@ function imu_sine_feedback!(sp, cal; offset_deg::Real=0.0,
 end
 
 function make_pcc_reference(; shape::Symbol=:circle,
-                             approach_seconds::Real=15.0,
-                             transition_pause_s::Real=2.0,
-                             trajectory_seconds::Real=60.0,
-                             start_slow_s::Real=2.0,
+                             approach_seconds::Real=30.0,
+                             transition_pause_s::Real=4.0,
+                             trajectory_seconds::Real=120.0,
+                             start_slow_s::Real=4.0,
+                             wave_height_mm::Real=15.0,
                              bend_sides=nothing)
     if !isdefined(Main, :compute_trajectory)
         include(joinpath(@__DIR__, "..", "two_segment_pcc_path_tracking.jl"))
@@ -1512,11 +1533,12 @@ function make_pcc_reference(; shape::Symbol=:circle,
     end
     bend_sides isa NTuple{2,Int} && all(x -> x in (-1, 1), bend_sides) ||
         error("弯曲侧必须是两个 ±1 符号")
-    shape in (:circle, :rectangle) || error("轨迹形状须为 :circle 或 :rectangle")
+    shape in (:circle, :rectangle, :wave_circle) ||
+        error("轨迹形状须为 :circle、:rectangle 或 :wave_circle")
     all(isfinite, (approach_seconds, trajectory_seconds, transition_pause_s, start_slow_s)) &&
         approach_seconds > 0 && trajectory_seconds > 0 && transition_pause_s > 0 &&
         0 < start_slow_s < trajectory_seconds || error("轨迹时长参数无效")
-    state = Base.invokelatest(compute_trajectory; shape, bend_sides)
+    state = Base.invokelatest(compute_trajectory; shape, bend_sides, wave_height_mm)
     n = length(state.trajectory)
     approach_steps = state.shape_start_index - 1
     shape_samples = n - approach_steps
@@ -1563,6 +1585,7 @@ function make_pcc_reference(; shape::Symbol=:circle,
         error("轨迹参考包含无效角度")
     maximum(abs, reduce(vcat, axial)) <= 150 || error("轨迹轴向目标超过 ±150°")
     (; state, shape, times, bend, axial, at, duration=times[end], bend_sides,
+       wave_height_mm=Float64(wave_height_mm),
        approach_end_s=Float64(approach_seconds),
        track_start_s=Float64(approach_seconds + transition_pause_s),
        start_slow_s=Float64(start_slow_s))
@@ -1570,6 +1593,10 @@ end
 
 make_circle_reference(; kwargs...) = make_pcc_reference(; shape=:circle, kwargs...)
 make_rectangle_reference(; kwargs...) = make_pcc_reference(; shape=:rectangle, kwargs...)
+make_wave_circle_reference(; kwargs...) = make_pcc_reference(; shape=:wave_circle, kwargs...)
+
+pcc_shape_name(shape::Symbol) = shape == :circle ? "圆形" :
+    shape == :rectangle ? "矩形" : shape == :wave_circle ? "空间波浪圆" : string(shape)
 
 # 两段串联：舵机1控制第一段 IMU1；舵机2控制第二段 IMU2。
 # 当前反馈角仅适用于两段轴向关节机械固定、IMU 轴对齐的平面弯曲。
@@ -1582,6 +1609,8 @@ function dual_imu_feedback!(sp, cal1, cal2;
                             max_step_ticks=(800, 800),
                             speed_rpm=(20.0, 20.0),
                             kp=(0.8, 0.8), ki=(0.03, 0.03), kd=(0.08, 0.08),
+                            approach_kp=nothing, approach_ki=nothing,
+                            approach_kd=nothing, gain_blend_s::Real=1.0,
                             imu_filter_tau_s::Real=0.03,
                             imu_spike_margin_deg::Real=10.0,
                             imu_max_rate_deg_s::Real=250.0,
@@ -1590,6 +1619,7 @@ function dual_imu_feedback!(sp, cal1, cal2;
                             max_error_growth_deg::Real=15.0,
                             circle_max_error_deg::Real=90.0,
                             loop_pause::Real=0.02,
+                            position_query_interval_s::Real=0.25,
                             plot_interval_s::Real=0.2,
                             manual_speed_rpm::Real=8.0,
                             axial_manual_range_pulse::Integer=500,
@@ -1624,6 +1654,16 @@ function dual_imu_feedback!(sp, cal1, cal2;
     all(x -> 0 < x <= 113, speed_rpm) || error("双段速度须在 0～113 RPM 内")
     all(x -> x > 0, kp) && all(x -> x >= 0, ki) && all(x -> x >= 0, kd) ||
         error("双段 PID 增益无效")
+    approach_kp = approach_kp === nothing ? kp : approach_kp
+    approach_ki = approach_ki === nothing ? ki : approach_ki
+    approach_kd = approach_kd === nothing ? kd : approach_kd
+    for (name, values) in (("接近 kp", approach_kp), ("接近 ki", approach_ki),
+                           ("接近 kd", approach_kd))
+        length(values) == 2 && all(isfinite, values) || error("$(name) 须给两个有效数值")
+    end
+    all(x -> x > 0, approach_kp) && all(x -> x >= 0, approach_ki) &&
+        all(x -> x >= 0, approach_kd) || error("接近阶段 PID 增益无效")
+    isfinite(gain_blend_s) && gain_blend_s > 0 || error("增益过渡时间必须大于零")
     isfinite(manual_speed_rpm) && 0 < manual_speed_rpm <= 113 ||
         error("手动回位速度须在 0～113 RPM 内")
     1 <= axial_manual_range_pulse <= 1000 && 20 <= axial_manual_move_ms <= 5000 ||
@@ -1636,12 +1676,13 @@ function dual_imu_feedback!(sp, cal1, cal2;
         isfinite(max_error_growth_deg) && max_error_growth_deg > 0 &&
         isfinite(circle_max_error_deg) && circle_max_error_deg > 0 &&
         isfinite(loop_pause) && loop_pause >= 0 &&
+        isfinite(position_query_interval_s) && 0.1 <= position_query_interval_s <= 0.5 &&
         isfinite(plot_interval_s) && plot_interval_s > 0 ||
         error("双段滤波、采样或绘图间隔参数无效")
 
     trajectory_ui = circle_reference !== nothing
     circle_template = circle_reference
-    rectangle_cache = Ref{Any}(nothing)
+    reference_cache = Dict{Symbol,Any}()
     cals = (cal1, cal2)
     idle, running, stopping, emergency, manual, arming = 0, 1, 2, 3, 4, 5
     state = Threads.Atomic{Int}(idle)
@@ -1730,9 +1771,16 @@ function dual_imu_feedback!(sp, cal1, cal2;
             end
             lower = [max(cal.origin - max_excursion_ticks, -32767) for cal in cals]
             upper = [min(cal.origin + max_excursion_ticks, 32767) for cal in cals]
+            positions = zeros(Int, 2)
+            last_bend_command = zeros(Int, 2)
+            position_available = falses(2)
+            bend_command_warning = falses(2)
             for i in 1:2
                 position = servo_position!(sp, cals[i].servo_id)
                 lower[i] <= position <= upper[i] || error("舵机 $(i) 已超出标定行程")
+                positions[i] = position
+                last_bend_command[i] = position
+                position_available[i] = true
             end
             filters = [IMUQuaternionFilter(), IMUQuaternionFilter()]
             previous_wrapped = fill(NaN, 2)
@@ -1746,8 +1794,11 @@ function dual_imu_feedback!(sp, cal1, cal2;
             last_home_mode = home_mode[]
             started = time()
             last_plot_time = -Inf
+            last_position_read = time()
+            position_feedback_warning = false
             last_timing_report = started
             last_phase = :none
+            last_gain_phase = :none
             cycle_count = 0
             cycle_time_sum = 0.0
             stage_time_sum = zeros(6)
@@ -1755,7 +1806,7 @@ function dual_imu_feedback!(sp, cal1, cal2;
                 "回中回直中：两段弯曲目标 0°，两台轴向舵机目标 1500" :
                 (circle_reference === nothing ?
                  "双段 PID 正在控制；第二段反馈为 IMU2 - IMU1 平面角差" :
-                 "PCC $(circle_reference.shape == :circle ? "圆形" : "矩形")轨迹跟踪中：两段弯曲按双 IMU 姿态闭环，轴向直接执行 PCC 目标角")
+                 "PCC $(pcc_shape_name(circle_reference.shape))轨迹跟踪中：两段弯曲按双 IMU 姿态闭环，轴向直接执行 PCC 目标角")
             (circle_reference === nothing || deferred_plot) ||
                 plot.update_axial(0.0, axial_pulses)
             while state[] == running
@@ -1786,11 +1837,16 @@ function dual_imu_feedback!(sp, cal1, cal2;
                             reference_elapsed < circle_reference.track_start_s ? :pause :
                             reference_elapsed < circle_reference.track_start_s +
                                                 circle_reference.start_slow_s ? :slow_start : :tracking
+                    if !home_mode[] && phase != last_gain_phase
+                        # 第一段接近时积累的积分不带入停留和轨迹跟踪。
+                        phase in (:pause, :slow_start) && (integrals[1] = 0.0)
+                        last_gain_phase = phase
+                    end
                     if !home_mode[] && phase != last_phase
                         plot.status[] = phase == :approach ? "正在从直态平滑接近轨迹起点" :
-                            phase == :pause ? "已到轨迹起点，停留 2 秒等待弯曲和轴向跟上" :
+                            phase == :pause ? "已到轨迹起点，停留 4 秒等待弯曲和轴向跟上" :
                             phase == :slow_start ? "轨迹起步阶段：目标速度逐渐提高" :
-                            "正在跟踪 $(circle_reference.shape == :circle ? "圆形" : "矩形")轨迹"
+                            "正在跟踪 $(pcc_shape_name(circle_reference.shape))轨迹"
                         last_phase = phase
                     end
                     sample = home_mode[] ? (bend=(0.0, 0.0), axial=(0.0, 0.0)) :
@@ -1879,14 +1935,42 @@ function dual_imu_feedback!(sp, cal1, cal2;
                 end
                 previous_elapsed = elapsed
                 before_position_read = time()
-                positions = [servo_position!(sp, cals[i].servo_id; verbose=false) for i in 1:2]
+                if time() - last_position_read >= position_query_interval_s
+                    for i in 1:2
+                        position = servo_position_or_nothing!(sp, cals[i].servo_id)
+                        if position === nothing
+                            position_available[i] = false
+                            position_feedback_warning = true
+                            plot.status[] = "舵机 $(cals[i].servo_id) 位置反馈超时；跳过该段弯曲指令并继续控制，正在重试"
+                        else
+                            positions[i] = position
+                            position_available[i] = true
+                        end
+                    end
+                    last_position_read = time()
+                    if position_feedback_warning && all(position_available)
+                        plot.status[] = "两台弯曲舵机的位置反馈已恢复"
+                        position_feedback_warning = false
+                    end
+                end
                 state[] == running || break
                 after_position_read = time()
-                results = [pid_position_step(errors[i], filtered_rate[i], dt,
-                    integrals[i], cals[i].deg_per_tick, positions[i], lower[i], upper[i],
-                    max_step_ticks[i], kp[i], ki[i], kd[i]) for i in 1:2]
+                blend = circle_reference === nothing ? 1.0 :
+                    home_mode[] ? 0.0 :
+                    pcc_gain_blend(elapsed, circle_reference.track_start_s, gain_blend_s)
+                active_kp = pcc_blend_gains(approach_kp, kp, blend)
+                active_ki = pcc_blend_gains(approach_ki, ki, blend)
+                active_kd = pcc_blend_gains(approach_kd, kd, blend)
+                results = Vector{Any}(undef, 2)
                 for i in 1:2
-                    integrals[i] = results[i].integral
+                    if position_available[i]
+                        results[i] = pid_position_step(errors[i], filtered_rate[i], dt,
+                            integrals[i], cals[i].deg_per_tick, positions[i], lower[i], upper[i],
+                            max_step_ticks[i], active_kp[i], active_ki[i], active_kd[i])
+                        integrals[i] = results[i].integral
+                    else
+                        results[i] = nothing
+                    end
                 end
                 (circle_reference === nothing || render_now) &&
                     plot.update(elapsed, targets[], measured)
@@ -1894,8 +1978,9 @@ function dual_imu_feedback!(sp, cal1, cal2;
                     println("第一段=$(round(measured[1]; digits=2))° / $(targets[][1])°；第二段相对=$(round(measured[2]; digits=2))° / $(targets[][2])°")
                 before_bend_send = time()
                 for i in 1:2
+                    position_available[i] || continue
                     target = results[i].target
-                    if target != positions[i] && state[] == running
+                    if target != last_bend_command[i] && state[] == running
                         sent = lock(USB_WRITE_LOCK) do
                             state[] == running || return false
                             send_line!(sp, "P,$(cals[i].servo_id),$(target),$(speed_rpm[i])")
@@ -1904,7 +1989,21 @@ function dual_imu_feedback!(sp, cal1, cal2;
                         sent || break
                         ack = wait_line!(sp, x -> startswith(x, "ACK,P,$(cals[i].servo_id),") ||
                                                   startswith(x, "ERR,"); timeout=0.3)
-                        startswith(ack, "ACK,P,") || error("第 $(i) 段位置指令失败：$(ack)")
+                        if !startswith(ack, "ACK,P,")
+                            recoverable = ack in ("ERR,SPEED_WRITE,$(cals[i].servo_id)",
+                                                  "ERR,TARGET_WRITE,$(cals[i].servo_id)",
+                                                  "ERR,SERVO_TIMEOUT,$(cals[i].servo_id)")
+                            recoverable || error("第 $(i) 段位置指令失败：$(ack)")
+                            bend_command_warning[i] = true
+                            plot.status[] = "第 $(i) 段弯曲指令暂未被舵机确认（$(ack)）；继续运行并在后续控制周期重试"
+                            continue
+                        end
+                        last_bend_command[i] = target
+                        if bend_command_warning[i]
+                            bend_command_warning[i] = false
+                            all(x -> !x, bend_command_warning) &&
+                                (plot.status[] = "弯曲舵机指令通信已恢复")
+                        end
                     end
                 end
                 after_bend_send = time()
@@ -1948,7 +2047,7 @@ function dual_imu_feedback!(sp, cal1, cal2;
                 if auto_stop_at_reference_end && circle_reference !== nothing &&
                    !home_mode[] && elapsed >= circle_reference.duration
                     state[] = stopping
-                    plot.status[] = "$(circle_reference.shape == :circle ? "圆形" : "矩形")轨迹已完成，正在保持位置并生成结果图"
+                    plot.status[] = "$(pcc_shape_name(circle_reference.shape))轨迹已完成，正在保持位置并生成结果图"
                 end
                 after_axial_send = time()
                 stage_time_sum .+= (after_imu - cycle_started,
@@ -2208,18 +2307,19 @@ function dual_imu_feedback!(sp, cal1, cal2;
                 reference = if shape == :circle
                     circle_template
                 else
-                    if rectangle_cache[] === nothing
-                        plot.status[] = "正在生成矩形 PCC 参考轨迹"
-                        rectangle_cache[] = make_rectangle_reference(;
+                    if !haskey(reference_cache, shape)
+                        plot.status[] = "正在生成$(pcc_shape_name(shape)) PCC 参考轨迹"
+                        reference_cache[shape] = make_pcc_reference(; shape,
                             bend_sides=circle_template.bend_sides,
                             approach_seconds=circle_template.approach_end_s,
                             transition_pause_s=circle_template.track_start_s -
                                                circle_template.approach_end_s,
                             trajectory_seconds=circle_template.duration -
                                                circle_template.track_start_s,
-                            start_slow_s=circle_template.start_slow_s)
+                            start_slow_s=circle_template.start_slow_s,
+                            wave_height_mm=circle_template.wave_height_mm)
                     end
-                    rectangle_cache[]
+                    reference_cache[shape]
                 end
                 pair = fresh_imu_pair!(sp)
                 check_circle_straight_pose(pair;
@@ -2240,7 +2340,7 @@ function dual_imu_feedback!(sp, cal1, cal2;
                 @async run_control!()
             catch err
                 state[] == arming && (state[] = idle)
-                plot.status[] = "$(shape == :circle ? "圆形" : "矩形")轨迹未启动：$(sprint(showerror, err))"
+                plot.status[] = "$(pcc_shape_name(shape))轨迹未启动：$(sprint(showerror, err))"
             end
         end
     end
@@ -2258,6 +2358,9 @@ function dual_imu_feedback!(sp, cal1, cal2;
     if trajectory_ui
         GM.on(plot.rectangle_button.clicks) do _
             start_trajectory!(:rectangle)
+        end
+        GM.on(plot.wave_circle_button.clicks) do _
+            start_trajectory!(:wave_circle)
         end
         GM.on(plot.angle_button.clicks) do _
             a = tryparse(Float64, strip(plot.target1_box.displayed_string[]))
@@ -2305,7 +2408,8 @@ function dual_imu_feedback!(sp, cal1, cal2;
     (; figure=plot.figure, state, emergency_stop=emergency_stop!,
      target1_box=plot.target1_box, target2_box=plot.target2_box,
      read_button=plot.read_button, start_button=plot.start_button,
-     rectangle_button=plot.rectangle_button, angle_button=plot.angle_button,
+     rectangle_button=plot.rectangle_button,
+     wave_circle_button=plot.wave_circle_button, angle_button=plot.angle_button,
      home_button=plot.home_button,
      stop_button=plot.stop_button, emergency_button=plot.emergency_button,
      manual_button=plot.manual_button, manual_sliders=plot.manual_sliders,

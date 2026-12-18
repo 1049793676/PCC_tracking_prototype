@@ -153,11 +153,15 @@ function solve_ik(target_pos, prev_controls, base_z_offset=0.0;
 end
 
 function compute_trajectory(; n_steps::Integer=N_STEPS, shape::Symbol=:rectangle,
-                            bend_sides::NTuple{2,Int}=(-1, -1))
+                            bend_sides::NTuple{2,Int}=(-1, -1),
+                            wave_height_mm::Real=15.0)
     n_steps >= 4 || error("n_steps 必须至少为 4")
     all(s -> s in (-1, 1), bend_sides) || error("每段物理弯曲侧必须为 ±1")
-    shape in (:rectangle, :circle, :infinity, :s_curve) ||
+    shape in (:rectangle, :circle, :wave_circle, :infinity, :s_curve) ||
         error("不支持的轨迹形状：$shape")
+    shape == :wave_circle &&
+        !(isfinite(wave_height_mm) && 0 < wave_height_mm <= 20) &&
+        error("空间波浪圆的 Y 向起伏幅值须在 0～20 mm 之间")
     shape == :rectangle && n_steps % 4 != 0 &&
         error("矩形轨迹的 n_steps 必须是 4 的倍数")
     # 机械臂直态沿世界 -Z 方向；矩形中心关于 XY 平面镜像至 [0,300,-500] mm。
@@ -181,6 +185,10 @@ function compute_trajectory(; n_steps::Integer=N_STEPS, shape::Symbol=:rectangle
         path
     elseif shape == :circle
         [Point3f(center_x + half_x*cos(t), target_y, center_z + half_z*sin(t))
+         for t in range(0.0, 2pi; length=n_steps)]
+    elseif shape == :wave_circle
+        [Point3f(center_x + half_x*cos(t), target_y + wave_height_mm*sin(2t),
+                 center_z + half_z*sin(t))
          for t in range(0.0, 2pi; length=n_steps)]
     elseif shape == :infinity
         [Point3f(center_x + half_x*sin(t), target_y, center_z + half_z*sin(2t))

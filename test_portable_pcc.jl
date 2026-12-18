@@ -5,7 +5,7 @@ include(joinpath(@__DIR__, "dual_segment_imu_support.jl"))
 include(joinpath(@__DIR__, "two_segment_pcc_imu_servo_control.jl"))
 
 @testset "standalone PCC trajectory and direct drive reference" begin
-    for shape in (:rectangle, :circle, :infinity, :s_curve)
+    for shape in (:rectangle, :circle, :wave_circle, :infinity, :s_curve)
         state = compute_trajectory(shape=shape)
         ref = TwoSegmentPCCIMUServoControl.make_reference(state)
         @test length(ref.times) == length(state.trajectory)

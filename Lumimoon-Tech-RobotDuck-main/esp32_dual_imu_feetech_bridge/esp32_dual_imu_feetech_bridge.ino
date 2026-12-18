@@ -48,7 +48,7 @@
 constexpr uint8_t IMU_ADDRESS = 0x23;
 constexpr uint8_t QUATERNION_REGISTER = 0x16;
 constexpr uint32_t I2C_FREQUENCY = 100000;
-constexpr uint32_t SAMPLE_PERIOD_US = 20000;
+constexpr uint32_t SAMPLE_PERIOD_US = 10000;
 constexpr int IMU1_SDA_PIN = 8, IMU1_SCL_PIN = 9;
 constexpr int IMU2_SDA_PIN = 10, IMU2_SCL_PIN = 11;
 constexpr int SERVO_RX_PIN = 18, SERVO_TX_PIN = 21;

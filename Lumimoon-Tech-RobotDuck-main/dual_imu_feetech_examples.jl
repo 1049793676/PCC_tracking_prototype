@@ -26,14 +26,14 @@ second_calibration = calibrate_imu_servo!(controller; servo_id=2, imu_id=2, rela
 # 双段固定角度反馈，仅控制两台弯曲电机；轴向关节保持固定。
 dual_tracking = dual_imu_feedback!(controller, first_calibration, second_calibration; first_target_deg=0.0, second_target_deg=0.0, speed_rpm=(100.0, 20.0), max_step_ticks=(800, 800), max_excursion_ticks=7*TICKS_PER_TURN, kp=(0.1, 0.08), ki=(0.001, 0.001), kd=(0.001, 0.001), loop_pause=0.02, assume_axial_fixed=true)
 
-# PCC 圆轨迹参考不打开串口、不驱动电机；窗口内也能选择矩形轨迹。
-# 两种轨迹均用 15 秒从直态到起点，停留 2 秒，再用 60 秒跟踪形状。
+# PCC 轨迹参考不打开串口、不驱动电机；窗口内可选圆形、矩形或空间波浪圆。
+# 空间波浪圆沿 Y 方向起伏 15 mm；三种轨迹均用 30 秒接近、4 秒停留、120 秒跟踪。
 # 目标角使用连续速度插值；矩形在角点减速到零再转向，圆形平滑启停。
-circle_reference = make_circle_reference(bend_sides=(-1, -1))
+circle_reference = make_circle_reference(bend_sides=(-1, -1), wave_height_mm=15.0)
 
-# 实时绘图版本：窗口中可选圆形、矩形或输入两段固定角度；也可结束、紧急停止和回中回直。
-# 固定角度控制与回中回直可直接启动；圆形、矩形跟踪前需在直态记录四元数。
-circle_tracking = pcc_circle_feedback!(controller, first_calibration, second_calibration; circle_reference, axial_signs=(1, 1), speed_rpm=(50.0, 20.0), max_step_ticks=(800, 800), max_excursion_ticks=7*TICKS_PER_TURN, kp=(0.26, 0.2), ki=(0.015, 0.008), kd=(0.003, 0.003), loop_pause=0.02, axial_manual_move_ms=90)
+# 实时绘图版本：窗口中可选三种轨迹或输入两段固定角度；也可结束、紧急停止和回中回直。
+# 固定角度控制与回中回直可直接启动；轨迹跟踪前需在直态记录四元数。
+circle_tracking = pcc_circle_feedback!(controller, first_calibration, second_calibration; circle_reference, axial_signs=(1, 1), speed_rpm=(50.0, 20.0), max_step_ticks=(800, 800), max_excursion_ticks=7*TICKS_PER_TURN, kp=(0.26, 0.2), ki=(0.015, 0.008), kd=(0.003, 0.003), approach_kp=(0.18, 0.2), approach_ki=(0.0, 0.008), approach_kd=(0.003, 0.003), gain_blend_s=1.0, loop_pause=0.02, axial_manual_move_ms=90)
 
 # 离线绘图版本：轨迹跟踪时只采样与控制，结束后在同一窗口一次性绘制结果。
 # 与上面的实时版本二选一，不要同时启动两个窗口。
