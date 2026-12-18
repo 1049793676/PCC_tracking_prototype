@@ -1,5 +1,7 @@
 # 逐行运行示例：先加载函数，再按需运行连接、标定和一种控制入口。
 # 控制入口会打开窗口；点击“开始控制”后才开始跟踪。不要一次运行整份文件。
+# 新固件默认二进制 IMU 输出：先重新烧录 esp32_dual_imu_feetech_bridge.ino，
+# 再重新加载下面的函数文件并连接。旧 ASCII 固件也能读取，控制函数调用不变。
 include(joinpath(@__DIR__, "dual_imu_feetech_test.jl"))
 
 # ESP32 串口默认取第二个 COM；如不一致，修改函数文件中的 ESP32_PORT_OVERRIDE。
@@ -20,8 +22,9 @@ manual_fit = pcc_imu_manual_fit_test!(controller)
 
 # 第一段：弯曲电机 1 / IMU1；第二段：弯曲电机 2 / IMU2。
 # 标定会点动弯曲电机。启动圆轨迹前先运行这两行。
-first_calibration = calibrate_imu_servo!(controller; servo_id=1, imu_id=1)
-second_calibration = calibrate_imu_servo!(controller; servo_id=2, imu_id=2, relative_to_imu_id=1)
+# 标定点动及回程速度 20 RPM；每程至少允许 10 s，低速大行程会自动延长。
+first_calibration = calibrate_imu_servo!(controller; servo_id=1, imu_id=1, speed_rpm=50.0, move_timeout_s=20.0)
+second_calibration = calibrate_imu_servo!(controller; servo_id=2, imu_id=2, relative_to_imu_id=1, speed_rpm=50.0, move_timeout_s=20.0)
 
 # 双段固定角度反馈，仅控制两台弯曲电机；轴向关节保持固定。
 dual_tracking = dual_imu_feedback!(controller, first_calibration, second_calibration; first_target_deg=0.0, second_target_deg=0.0, speed_rpm=(100.0, 20.0), max_step_ticks=(800, 800), max_excursion_ticks=7*TICKS_PER_TURN, kp=(0.1, 0.08), ki=(0.001, 0.001), kd=(0.001, 0.001), loop_pause=0.02, assume_axial_fixed=true)
@@ -33,7 +36,18 @@ circle_reference = make_circle_reference(bend_sides=(-1, -1), wave_height_mm=15.
 
 # 实时绘图版本：窗口中可选三种轨迹或输入两段固定角度；也可结束、紧急停止和回中回直。
 # 固定角度控制与回中回直可直接启动；轨迹跟踪前需在直态记录四元数。
-circle_tracking = pcc_circle_feedback!(controller, first_calibration, second_calibration; circle_reference, axial_signs=(1, 1), speed_rpm=(50.0, 20.0), max_step_ticks=(800, 800), max_excursion_ticks=7*TICKS_PER_TURN, kp=(0.26, 0.2), ki=(0.015, 0.008), kd=(0.003, 0.003), approach_kp=(0.18, 0.2), approach_ki=(0.0, 0.008), approach_kd=(0.003, 0.003), gain_blend_s=1.0, loop_pause=0.02, axial_manual_move_ms=90)
+# 弯曲默认启用动态位置/速度：speed_rpm 为上限，不是每次固定速度。
+# 调节参数可加到下面的调用：bend_motion_time_s=0.10（越大越柔和、滞后可能更大），
+# bend_speed_slew_rpm_s=150.0（速度上限每秒变化量），
+# bend_position_correction_s=0.15（编码器校正时间常数），bend_feedforward_gain=1.0。
+# 位置仍每 0.25 s 查询；max_step_ticks 同时限制目标领先最近编码器反馈的距离。
+# 对照旧版时传入 bend_dynamic_motion=false；不要同时运行两个控制窗口。
+# 轴向轨迹默认动态速度/时间：axial_dynamic_motion=true，
+# axial_lookahead_s=0.10，axial_catchup_s=0.20，
+# axial_max_speed_deg_s=60.0，axial_acceleration_deg_s2=180.0。
+# 日志会显示两段轴向插补速度及每条指令时间（不是实测速度）。
+# axial_manual_move_ms 仅用于手动/回中及 axial_dynamic_motion=false 的旧模式。
+circle_tracking = pcc_circle_feedback!(controller, first_calibration, second_calibration; circle_reference, axial_signs=(1, 1), speed_rpm=(100.0, 100.0), max_step_ticks=(800, 800), max_excursion_ticks=7*TICKS_PER_TURN, kp=(0.26, 0.25), ki=(0.015, 0.015), kd=(0.003, 0.003), approach_kp=(0.18, 0.2), approach_ki=(0.008, 0.008), approach_kd=(0.003, 0.003), gain_blend_s=1.0, loop_pause=0.001, axial_manual_move_ms=150, axial_acceleration_deg_s2=120.0)
 
 # 离线绘图版本：轨迹跟踪时只采样与控制，结束后在同一窗口一次性绘制结果。
 # 与上面的实时版本二选一，不要同时启动两个窗口。

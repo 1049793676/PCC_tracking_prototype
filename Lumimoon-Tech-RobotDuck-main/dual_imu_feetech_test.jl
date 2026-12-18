@@ -9,6 +9,9 @@ import GLMakie as GM
 import TOML
 include(joinpath(@__DIR__, "pcc_reference_profiles.jl"))
 include(joinpath(@__DIR__, "pcc_fixed_axial_fit.jl"))
+include(joinpath(@__DIR__, "..", "imu_wire_protocol.jl"))
+include(joinpath(@__DIR__, "pcc_bend_motion.jl"))
+include(joinpath(@__DIR__, "pcc_axial_motion.jl"))
 
 # Windows 上列出 COM 设备；当前按用户确认的第二个 COM 连接 ESP32 的 USB CDC。
 function list_com_ports()
@@ -37,6 +40,7 @@ const TICKS_PER_TURN = 4096        # HD-1910 编码器刻度/圈
 const MAX_TEST_DELTA_TICKS = 200   # 相对点动安全上限；确认无干涉后再调大
 const RX_BUFFER = UInt8[]
 const PENDING_LINES = String[]
+const PENDING_IMU = Dict{Int,NamedTuple}()
 const ACTIVE_PORT = Ref("")
 const USB_WRITE_LOCK = ReentrantLock()
 
@@ -64,19 +68,15 @@ function drain_serial!(sp)
     LibSerialPort.nonblocking_read(sp)
     empty!(RX_BUFFER)
     empty!(PENDING_LINES)
+    empty!(PENDING_IMU)
     nothing
 end
 
 function poll_lines!(sp)
     incoming = LibSerialPort.nonblocking_read(sp)
-    isempty(incoming) || append!(RX_BUFFER, incoming)
-    while true
-        newline = findfirst(byte -> byte == UInt8(0x0a), RX_BUFFER)
-        newline === nothing && break
-        line = strip(String(copy(RX_BUFFER[1:newline-1])))
-        deleteat!(RX_BUFFER, 1:newline)
-        isempty(line) || push!(PENDING_LINES, line)
-    end
+    records, messages = IMUWireProtocol.decode!(RX_BUFFER, incoming)
+    merge!(PENDING_IMU, records) # at most the newest frame for each IMU
+    append!(PENDING_LINES, messages)
     nothing
 end
 
@@ -118,24 +118,14 @@ function read_imu_pair!(sp; seconds=1.0)
     deadline = time() + seconds
     while time() < deadline
         poll_lines!(sp)
+        for (id, r) in PENDING_IMU
+            latest[id] = (sequence=r.sequence, timestamp_us=r.timestamp_us,
+                          quaternion=r.raw_q, norm=r.reported_norm)
+        end
+        empty!(PENDING_IMU)
         while !isempty(PENDING_LINES)
             line = popfirst!(PENDING_LINES)
-            fields = split(line, ',')
-            if length(fields) == 9 && fields[1] == "IMU"
-                try
-                    id = parse(Int, fields[2])
-                    id in (1, 2) || continue
-                    q = parse.(Float64, fields[5:8])
-                    all(isfinite, q) || continue
-                    latest[id] = (sequence=parse(UInt32, fields[3]),
-                        timestamp_us=parse(UInt32, fields[4]), quaternion=q,
-                        norm=parse(Float64, fields[9]))
-                catch
-                    # 丢弃损坏或不完整的输出行，继续收集下一帧。
-                end
-            elseif !isempty(line)
-                println(line)
-            end
+            isempty(line) || println(line)
         end
         sleep(0.005)
     end
@@ -194,23 +184,13 @@ end
 function fresh_imu!(sp, id::Integer; timeout::Real=0.5)
     id in (1, 2) || error("IMU ID 只能为 1 或 2")
     poll_lines!(sp)
-    filter!(line -> !startswith(line, "IMU,"), PENDING_LINES)
+    empty!(PENDING_IMU)
     deadline = time() + timeout
     while time() < deadline
         poll_lines!(sp)
-        for i in eachindex(PENDING_LINES)
-            fields = split(PENDING_LINES[i], ',')
-            if length(fields) == 9 && fields[1] == "IMU" && fields[2] == string(id)
-                splice!(PENDING_LINES, i)
-                try
-                    q = parse.(Float64, fields[5:8])
-                    n = sqrt(sum(abs2, q))
-                    all(isfinite, q) && 0.9 < n < 1.1 || break
-                    return q ./ n
-                catch
-                    break
-                end
-            end
+        if haskey(PENDING_IMU, id)
+            r = pop!(PENDING_IMU, id)
+            0.9 < norm(r.raw_q) < 1.1 && return r.q
         end
         sleep(0.005)
     end
@@ -220,33 +200,16 @@ end
 # 同一控制周期内取两只 IMU 的新帧，避免用相隔很久的姿态相减。
 function fresh_imu_pair!(sp; timeout::Real=0.5, max_skew_us::Integer=2_000)
     poll_lines!(sp)
-    filter!(line -> !startswith(line, "IMU,"), PENDING_LINES)
+    empty!(PENDING_IMU)
     latest = Dict{Int,NamedTuple}()
     deadline = time() + timeout
     while time() < deadline
         poll_lines!(sp)
-        i = 1
-        while i <= length(PENDING_LINES)
-            line = PENDING_LINES[i]
-            fields = split(line, ',')
-            if length(fields) == 9 && fields[1] == "IMU" && fields[2] in ("1", "2")
-                splice!(PENDING_LINES, i)
-                try
-                    q = parse.(Float64, fields[5:8])
-                    n = sqrt(sum(abs2, q))
-                    all(isfinite, q) && 0.9 < n < 1.1 || continue
-                    id = parse(Int, fields[2])
-                    latest[id] = (q=q ./ n, raw_q=q,
-                                  reported_norm=parse(Float64, fields[9]),
-                                  sequence=parse(UInt32, fields[3]),
-                                  timestamp_us=parse(UInt32, fields[4]))
-                catch
-                    # 损坏的单帧不会影响另一只 IMU。
-                end
-            else
-                i += 1
-            end
+        for (id, r) in PENDING_IMU
+            0.9 < norm(r.raw_q) < 1.1 || continue
+            latest[id] = r
         end
+        empty!(PENDING_IMU)
         if haskey(latest, 1) && haskey(latest, 2)
             delta = Int64(reinterpret(Int32,
                 latest[1].timestamp_us - latest[2].timestamp_us))
@@ -593,7 +556,9 @@ end
 # 标定使用绝对四元数推算的有符号 Z 轴弯曲角，不自动切换到另一只 IMU。
 # 500 ticks 约为舵机输出轴 44°；这是机械行程，不等于操作臂弯曲角。
 function calibrate_imu_servo!(sp; servo_id::Integer=1, imu_id::Integer=1,
-                              jog_ticks::Integer=500, speed_rpm::Real=8.0,
+                              jog_ticks::Integer=500, speed_rpm::Real=20.0,
+                              move_timeout_s::Real=10.0,
+                              position_poll_s::Real=0.25,
                               return_tolerance_ticks::Integer=20,
                               relative_to_imu_id::Union{Nothing,Integer}=nothing,
                               quaternion_convention::Symbol=:sensor_to_world,
@@ -604,11 +569,41 @@ function calibrate_imu_servo!(sp; servo_id::Integer=1, imu_id::Integer=1,
     relative_to_imu_id === nothing ||
         (relative_to_imu_id in (1, 2) && relative_to_imu_id != imu_id) ||
         error("相对角的基准 IMU 必须是另一只 IMU")
-    isfinite(speed_rpm) && 0 < speed_rpm <= 10 || error("标定速度须在 0～10 RPM")
+    isfinite(speed_rpm) && 0 < speed_rpm <= 50 || error("标定速度须在 0～50 RPM")
+    isfinite(move_timeout_s) && move_timeout_s > 0 || error("标定等待时间必须为正")
+    isfinite(position_poll_s) && 0.25 <= position_poll_s <= 1.0 ||
+        error("标定位置查询间隔须为 0.25～1.0 s")
     servo_mode!(sp, servo_id) in (0, 4) || error("舵机不是位置模式；未点动")
     enable_servo_multiturn!(sp, servo_id)
     origin = servo_position!(sp, servo_id)
     -32767 <= origin + jog_ticks <= 32767 || error("标定目标超出舵机位置范围")
+    target = origin + jog_ticks
+    # Match firmware RPM quantization; include load/settling margin, not a
+    # guarantee that a mechanical obstruction can be overcome by waiting.
+    effective_rpm = max(1, round(Int, speed_rpm / 0.732)) * 0.732
+    function wait_position(target_position, from_position, tolerance, phase)
+        budget = max(Float64(move_timeout_s),
+            3 * abs(target_position-from_position)*60/(TICKS_PER_TURN*effective_rpm) + 2.0)
+        deadline = time() + budget
+        actual = nothing
+        while time() < deadline
+            position = servo_position_or_nothing!(sp, servo_id;
+                timeout=min(0.5, max(0.1, deadline-time())))
+            if position !== nothing
+                actual = position
+                abs(position-target_position) <= tolerance && return position
+            end
+            sleep(min(position_poll_s, max(0.0, deadline-time())))
+        end
+        detail = actual === nothing ? "未收到有效位置反馈" :
+            "最后反馈 $(actual) ticks，相差 $(abs(actual-target_position)) ticks"
+        error("标定$(phase)未到位：舵机 $(servo_id)，目标 $(target_position) ticks，$(detail)，容差 $(tolerance) ticks，速度上限 $(speed_rpm) RPM，等待 $(round(budget; digits=1)) s")
+    end
+    function send_position(target_position, phase)
+        send_line!(sp, "P,$(servo_id),$(target_position),$(speed_rpm)")
+        ack = wait_line!(sp, x -> startswith(x, "ACK,P,$(servo_id),") || startswith(x, "ERR,"); timeout=1.0)
+        startswith(ack, "ERR,") && error("标定$(phase)指令失败：$(ack)")
+    end
     function one_angle()
         if relative_to_imu_id === nothing
             return imu_z_bend_deg(fresh_imu!(sp, imu_id);
@@ -633,16 +628,12 @@ function calibrate_imu_servo!(sp; servo_id::Integer=1, imu_id::Integer=1,
     calibration = nothing
     returned_position = origin
     try
-        move_servo_relative!(sp, jog_ticks; id=servo_id, speed_rpm=speed_rpm,
-                             max_delta_ticks=800)
+        # Use exactly the origin used for the calibration/check, rather than
+        # querying another position inside move_servo_relative!.
+        # Even if ACK is lost, a transmitted command may already have moved.
         moved = true
-        deadline = time() + 5.0
-        while time() < deadline
-            abs(servo_position!(sp, servo_id) - (origin + jog_ticks)) <= 10 && break
-            sleep(0.1)
-        end
-        actual = servo_position!(sp, servo_id)
-        abs(actual - (origin + jog_ticks)) <= 10 || error("舵机未到标定目标位置")
+        send_position(target, "点动")
+        actual = wait_position(target, origin, 10, "点动")
         sleep(0.25)
         angle = mod(measured_angle() - initial_angle + 180, 360) - 180
         println("Z 轴标定响应：IMU$(imu_id)=$(round(angle; digits=3))°")
@@ -658,18 +649,8 @@ function calibrate_imu_servo!(sp; servo_id::Integer=1, imu_id::Integer=1,
         println("Z 轴标定：IMU$(imu_id)，舵机 $(actual-origin) ticks 对应 $(round(angle; digits=2))°；正在回到初始位置")
     finally
         if moved
-            send_line!(sp, "P,$(servo_id),$(origin),$(speed_rpm)")
-            ack = wait_line!(sp, x -> startswith(x, "ACK,P,$(servo_id),") || startswith(x, "ERR,"); timeout=1.0)
-            startswith(ack, "ERR,") && error("标定回程失败：$(ack)")
-            deadline = time() + 5.0
-            while time() < deadline
-                returned_position = servo_position!(sp, servo_id)
-                abs(returned_position - origin) <= return_tolerance_ticks && break
-                sleep(0.1)
-            end
-            returned_position = servo_position!(sp, servo_id)
-            abs(returned_position - origin) <= return_tolerance_ticks ||
-                error("标定回程未到允许范围：目标 $(origin) ticks，实际 $(returned_position) ticks，相差 $(abs(returned_position-origin)) ticks，容差 $(return_tolerance_ticks) ticks")
+            send_position(origin, "回程")
+            returned_position = wait_position(origin, target, return_tolerance_ticks, "回程")
         end
     end
     returned_position != origin &&
@@ -773,21 +754,31 @@ function make_two_segment_feedback_plot(; first_target_deg::Real=0.0,
                                          quaternion_convention::Symbol=:sensor_to_world,
                                          show_window::Bool=true)
     figure = GM.Figure(size=circle_mode ? (1650, 1220) : (1120, 920))
-    axes = [GM.Axis(figure[row, col], xlabel="时间 (s)", ylabel="角度 / 误差 (deg)",
-                    title= row == 1 ? (col == 1 ? (circle_mode ? "第一段：IMU 姿态拟合弯曲角" : "第一段：IMU1 投影角") :
-                                                   (circle_mode ? "第二段：IMU 姿态拟合弯曲角" : "第二段：IMU2 - IMU1 平面角差")) :
-                                      (col == 1 ? "第一段误差" : "第二段误差"))
-            for row in 1:2, col in 1:2]
+    segment_colors = (:dodgerblue, :darkorange)
+    angle_axis = GM.Axis(figure[1, 1], xlabel="时间 (s)", ylabel="弯曲角 (deg)",
+        title=circle_mode ? "双段 IMU 姿态拟合弯曲角" : "双段弯曲角：IMU1 投影 / IMU2−IMU1")
+    error_axis = GM.Axis(figure[2, 1], xlabel="时间 (s)", ylabel="目标 − 实测 (deg)",
+        title="双段角度误差")
+    information = GM.GridLayout()
+    figure[1:(circle_mode ? 3 : 2), circle_mode ? 3 : 2] = information
+    GM.rowgap!(information, 16)
+    if circle_mode
+        GM.colsize!(figure.layout, 1, GM.Relative(0.34))
+        GM.colsize!(figure.layout, 2, GM.Relative(0.38))
+        GM.colsize!(figure.layout, 3, GM.Relative(0.28))
+    end
     desired = [GM.Observable(GM.Point2f[]) for _ in 1:2]
     measured = [GM.Observable(GM.Point2f[]) for _ in 1:2]
     errors = [GM.Observable(GM.Point2f[]) for _ in 1:2]
     for i in 1:2
-        GM.lines!(axes[1, i], desired[i]; color=:dodgerblue, label="目标")
-        GM.lines!(axes[1, i], measured[i]; color=:orange, label="实测")
-        GM.axislegend(axes[1, i]; position=:rt)
-        GM.lines!(axes[2, i], errors[i]; color=:crimson)
-        GM.hlines!(axes[2, i], [0.0]; color=:gray, linestyle=:dash)
+        GM.lines!(angle_axis, desired[i]; color=segment_colors[i], linestyle=:dash,
+                  label="第 $(i) 段目标")
+        GM.lines!(angle_axis, measured[i]; color=segment_colors[i], label="第 $(i) 段实测")
+        GM.lines!(error_axis, errors[i]; color=segment_colors[i], label="第 $(i) 段")
     end
+    GM.axislegend(angle_axis; position=:rt, nbanks=2, labelsize=12)
+    GM.axislegend(error_axis; position=:rt, labelsize=12)
+    GM.hlines!(error_axis, [0.0]; color=:gray, linestyle=:dash)
     target_tip_trace = GM.Observable(GM.Point3f[])
     fitted_tip_trace = GM.Observable(GM.Point3f[])
     imu_world_alignment = Ref{Any}(nothing)
@@ -799,29 +790,35 @@ function make_two_segment_feedback_plot(; first_target_deg::Real=0.0,
     imu_frame_axes = nothing
     drive_diagnostic = GM.Observable("四电机姿态诊断：等待记录直态及 IMU 数据")
     if circle_state !== nothing
-        path_axis = GM.Axis3(figure[1:2, 3], xlabel="X (mm)", ylabel="Y (mm)",
+        path_axis = GM.Axis3(figure[1:3, 2], xlabel="X (mm)", ylabel="Y (mm)",
                              zlabel="Z (mm)", aspect=:data,
-                             title="三维 PCC：蓝色目标 / 橙色重力拟合 + 指令轴向角")
-        diagnostic_panel = GM.GridLayout()
-        figure[3, 3] = diagnostic_panel
+                             title="三维操作臂\n拟合：蓝 / 橙；目标：紫 / 绿虚线")
         attitude_title = GM.Observable("姿态误差：等待 IMU 数据")
-        GM.Label(diagnostic_panel[1, 1], attitude_title;
-                 justification=:left, halign=:left, fontsize=15)
-        GM.Label(diagnostic_panel[2, 1], drive_diagnostic;
-                 justification=:left, halign=:left, fontsize=15)
+        GM.Label(information[3, 1], attitude_title;
+                 justification=:left, halign=:left, valign=:top,
+                 word_wrap=true, tellwidth=false, fontsize=15)
+        GM.Label(information[4, 1], drive_diagnostic;
+                 justification=:left, halign=:left, valign=:top,
+                 word_wrap=true, tellwidth=false, fontsize=15)
         target_arm = GM.Observable(copy(circle_state.joints_history[1]))
         fitted_arm = GM.Observable(copy(circle_state.joints_history[1]))
         target_path = GM.Observable(copy(circle_state.target_trajectory))
         GM.lines!(path_axis, target_path;
-                  color=:dodgerblue, linewidth=2, linestyle=:dash)
-        GM.lines!(path_axis, target_tip_trace; color=:dodgerblue, linewidth=2)
-        GM.lines!(path_axis, fitted_tip_trace; color=:orange, linewidth=2)
-        GM.lines!(path_axis, target_arm; color=:dodgerblue, linewidth=8)
-        GM.lines!(path_axis, fitted_arm; color=:orange, linewidth=5)
-        GM.scatter!(path_axis, GM.lift(arm -> [arm[8], arm[end]], target_arm);
-                    color=:dodgerblue, markersize=12)
-        GM.scatter!(path_axis, GM.lift(arm -> [arm[8], arm[end]], fitted_arm);
-                    color=:orange, markersize=10)
+                  color=:gray, linewidth=2, linestyle=:dash)
+        GM.lines!(path_axis, target_tip_trace; color=:green, linewidth=2, linestyle=:dash)
+        GM.lines!(path_axis, fitted_tip_trace; color=segment_colors[2], linewidth=2)
+        # Each section contains one rigid module and N_LINKS bending links.
+        # Share its terminal joint with the next section so neither curve has a gap.
+        target_colors = (:purple, :green)
+        for section in 1:2
+            indices = (1 + (section-1)*(N_LINKS+1)):(1 + section*(N_LINKS+1))
+            GM.lines!(path_axis, GM.lift(arm -> arm[indices], target_arm);
+                      color=target_colors[section], linewidth=5, linestyle=:dash)
+            GM.lines!(path_axis, GM.lift(arm -> arm[indices], fitted_arm);
+                      color=segment_colors[section], linewidth=5)
+        end
+        GM.scatter!(path_axis, fitted_arm;
+                    color=:black, marker=:circle, markersize=9)
         target_frame_axes = [[GM.Observable(GM.Point3f[]) for _ in 1:3] for _ in 1:2]
         imu_frame_axes = [[GM.Observable(GM.Point3f[]) for _ in 1:3] for _ in 1:2]
         axis_colors = (:red, :green, :blue)
@@ -979,17 +976,18 @@ function make_two_segment_feedback_plot(; first_target_deg::Real=0.0,
         fit
     end
     controls = GM.GridLayout()
-    axial_axes = circle_mode ? [
-        GM.Axis(figure[3, i], xlabel="时间 (s)", ylabel="已发送脉宽 (μs)",
-                title="第 $(i) 段轴向通道 $(i)：控制板已确认的指令") for i in 1:2] : nothing
+    axial_axis = circle_mode ?
+        GM.Axis(figure[3, 1], xlabel="时间 (s)", ylabel="已发送脉宽 (μs)",
+                title="双段轴向通道指令") : nothing
     axial_traces = circle_mode ? [GM.Observable(GM.Point2f[]) for _ in 1:2] : nothing
     axial_times = Float32[]
     axial_pulse_history = [Float32[] for _ in 1:2]
     if circle_mode
         for i in 1:2
-            GM.lines!(axial_axes[i], axial_traces[i]; color=i == 1 ? :purple : :teal)
-            GM.hlines!(axial_axes[i], [1500.0]; color=:gray, linestyle=:dash)
+            GM.lines!(axial_axis, axial_traces[i]; color=segment_colors[i], label="第 $(i) 段")
         end
+        GM.hlines!(axial_axis, [1500.0]; color=:gray, linestyle=:dash)
+        GM.axislegend(axial_axis; position=:rt, labelsize=12)
     end
     function update_axial(t, pulses)
         circle_mode || return
@@ -997,12 +995,12 @@ function make_two_segment_feedback_plot(; first_target_deg::Real=0.0,
         for i in 1:2
             push!(axial_pulse_history[i], Float32(pulses[i]))
             axial_traces[i][] = GM.Point2f.(axial_times, axial_pulse_history[i])
-            GM.xlims!(axial_axes[i], 0.0, max(2.0, t + 0.5))
-            lo = min(1500.0f0, minimum(axial_pulse_history[i]))
-            hi = max(1500.0f0, maximum(axial_pulse_history[i]))
-            pad = max(50.0, 0.08 * (hi - lo))
-            GM.ylims!(axial_axes[i], max(450.0, lo - pad), min(2550.0, hi + pad))
         end
+        GM.xlims!(axial_axis, 0.0, max(2.0, t + 0.5))
+        lo = min(1500.0f0, minimum(minimum, axial_pulse_history))
+        hi = max(1500.0f0, maximum(maximum, axial_pulse_history))
+        pad = max(50.0, 0.08 * (hi - lo))
+        GM.ylims!(axial_axis, max(450.0, lo - pad), min(2550.0, hi + pad))
     end
     figure[circle_mode ? 4 : 3, 1:(circle_mode ? 3 : 2)] = controls
     GM.Label(controls[1, 1], "第一段角度目标 (deg)")
@@ -1014,8 +1012,8 @@ function make_two_segment_feedback_plot(; first_target_deg::Real=0.0,
     read_button = GM.Button(controls[2, 1], label="读取两段角度")
     start_button = GM.Button(controls[2, 2], label=circle_mode ? "跟踪圆形" : "开始控制")
     rectangle_button = circle_mode ? GM.Button(controls[2, 3], label="跟踪矩形") : nothing
-    wave_circle_button = circle_mode ? GM.Button(controls[4, 1:2], label="跟踪空间波浪圆") : nothing
-    angle_button = circle_mode ? GM.Button(controls[2, 4], label="开始角度控制") : nothing
+    wave_circle_button = circle_mode ? GM.Button(controls[2, 4], label="跟踪空间波浪圆") : nothing
+    angle_button = circle_mode ? GM.Button(controls[1, 5], label="开始角度控制") : nothing
     stop_button = GM.Button(circle_mode ? controls[3, 1] : controls[2, 3],
                             label="结束控制（保持位置）")
     emergency_button = GM.Button(circle_mode ? controls[3, 2] : controls[2, 4],
@@ -1031,19 +1029,21 @@ function make_two_segment_feedback_plot(; first_target_deg::Real=0.0,
     slider_labels = ("第一段弯曲电机 1 (ticks)", "第二段弯曲电机 2 (ticks)",
                      "第一段轴向通道 1 (脉宽)", "第二段轴向通道 2 (脉宽)")
     manual_sliders = [begin
-        row = i + (circle_mode ? 4 : 3)
+        row = i + 3
         GM.Label(controls[row, 1], slider_labels[i])
         GM.Slider(controls[row, 2:4]; range=i <= 2 ? bend_values : axial_values,
                   startvalue=0)
     end for i in 1:4]
-    capture_button = GM.Button(controls[circle_mode ? 9 : 8, 1:4],
+    capture_button = GM.Button(controls[8, 1:4],
                                label="轴向回中 1500 并记录两段直态四元数")
     status = GM.Observable(circle_mode ?
         "角度控制/回中回直可直接启动；轨迹跟踪须先在直态记录四元数" :
         "待机：输入两段目标角度，先用读取按钮核对两段姿态")
-    GM.Label(figure[circle_mode ? 5 : 4, 1:(circle_mode ? 3 : 2)], status)
+    GM.Label(information[1, 1], status; justification=:left, halign=:left,
+             valign=:top, word_wrap=true, tellwidth=false, fontsize=15)
     readout = GM.Observable("两段角度：尚未读取")
-    GM.Label(figure[circle_mode ? 6 : 5, 1:(circle_mode ? 3 : 2)], readout)
+    GM.Label(information[2, 1], readout; justification=:left, halign=:left,
+             valign=:top, word_wrap=true, tellwidth=false, fontsize=15)
     times = Float32[]
     target_hist = [Float32[] for _ in 1:2]
     measured_hist = [Float32[] for _ in 1:2]
@@ -1057,18 +1057,18 @@ function make_two_segment_feedback_plot(; first_target_deg::Real=0.0,
             desired[i][] = GM.Point2f.(times, target_hist[i])
             measured[i][] = GM.Point2f.(times, measured_hist[i])
             errors[i][] = GM.Point2f.(times, error_hist[i])
-            for row in 1:2
-                GM.xlims!(axes[row, i], 0.0, max(2.0, t + 0.5))
-            end
-            lo = min(minimum(target_hist[i]), minimum(measured_hist[i]))
-            hi = max(maximum(target_hist[i]), maximum(measured_hist[i]))
-            pad = max(1.0, 0.1 * (hi - lo))
-            GM.ylims!(axes[1, i], lo - pad, hi + pad)
-            elo = min(0.0f0, minimum(error_hist[i]))
-            ehi = max(0.0f0, maximum(error_hist[i]))
-            epad = max(1.0, 0.1 * (ehi - elo))
-            GM.ylims!(axes[2, i], elo - epad, ehi + epad)
         end
+        for axis in (angle_axis, error_axis)
+            GM.xlims!(axis, 0.0, max(2.0, t + 0.5))
+        end
+        lo = min(minimum(minimum, target_hist), minimum(minimum, measured_hist))
+        hi = max(maximum(maximum, target_hist), maximum(maximum, measured_hist))
+        pad = max(1.0, 0.1 * (hi - lo))
+        GM.ylims!(angle_axis, lo - pad, hi + pad)
+        elo = min(0.0f0, minimum(minimum, error_hist))
+        ehi = max(0.0f0, maximum(maximum, error_hist))
+        epad = max(1.0, 0.1 * (ehi - elo))
+        GM.ylims!(error_axis, elo - epad, ehi + epad)
     end
     function clear_history!()
         empty!(times)
@@ -1096,8 +1096,8 @@ function make_two_segment_feedback_plot(; first_target_deg::Real=0.0,
     end
     function set_angle_mode!(enabled::Bool)
         circle_mode || return
-        axes[1, 1].title[] = enabled ? "第一段：IMU1 投影角" : "第一段：IMU 姿态拟合弯曲角"
-        axes[1, 2].title[] = enabled ? "第二段：IMU2 - IMU1 平面角差" : "第二段：IMU 姿态拟合弯曲角"
+        angle_axis.title[] = enabled ? "双段弯曲角：IMU1 投影 / IMU2−IMU1" :
+                                      "双段 IMU 姿态拟合弯曲角"
     end
     show_window && display(figure)
     (; figure, update=update_plot, update_tip, update_axial, clear_history!,
@@ -1517,10 +1517,10 @@ function imu_sine_feedback!(sp, cal; offset_deg::Real=0.0,
 end
 
 function make_pcc_reference(; shape::Symbol=:circle,
-                             approach_seconds::Real=30.0,
-                             transition_pause_s::Real=4.0,
-                             trajectory_seconds::Real=120.0,
-                             start_slow_s::Real=4.0,
+                             approach_seconds::Real=15.0,
+                             transition_pause_s::Real=2.0,
+                             trajectory_seconds::Real=60.0,
+                             start_slow_s::Real=2.0,
                              wave_height_mm::Real=15.0,
                              bend_sides=nothing)
     if !isdefined(Main, :compute_trajectory)
@@ -1608,11 +1608,16 @@ function dual_imu_feedback!(sp, cal1, cal2;
                             max_excursion_ticks::Integer=7*TICKS_PER_TURN,
                             max_step_ticks=(800, 800),
                             speed_rpm=(20.0, 20.0),
+                            bend_dynamic_motion::Bool=true,
+                            bend_motion_time_s::Real=0.10,
+                            bend_speed_slew_rpm_s::Real=150.0,
+                            bend_position_correction_s::Real=0.15,
+                            bend_feedforward_gain::Real=1.0,
                             kp=(0.8, 0.8), ki=(0.03, 0.03), kd=(0.08, 0.08),
                             approach_kp=nothing, approach_ki=nothing,
                             approach_kd=nothing, gain_blend_s::Real=1.0,
                             imu_filter_tau_s::Real=0.03,
-                            imu_spike_margin_deg::Real=10.0,
+                            imu_spike_margin_deg::Real=2.0,
                             imu_max_rate_deg_s::Real=250.0,
                             imu_stale_timeout_s::Real=0.5,
                             derivative_filter_s::Real=0.1,
@@ -1624,6 +1629,11 @@ function dual_imu_feedback!(sp, cal1, cal2;
                             manual_speed_rpm::Real=8.0,
                             axial_manual_range_pulse::Integer=500,
                             axial_manual_move_ms::Integer=250,
+                            axial_dynamic_motion::Bool=true,
+                            axial_lookahead_s::Real=0.10,
+                            axial_catchup_s::Real=0.20,
+                            axial_max_speed_deg_s::Real=60.0,
+                            axial_acceleration_deg_s2::Real=180.0,
                             circle_reference=nothing,
                             axial_signs::NTuple{2,Int}=(1, 1),
                             deferred_plot::Bool=false,
@@ -1652,6 +1662,13 @@ function dual_imu_feedback!(sp, cal1, cal2;
         length(values) == 2 && all(isfinite, values) || error("$(name) 须给两个有效数值")
     end
     all(x -> 0 < x <= 113, speed_rpm) || error("双段速度须在 0～113 RPM 内")
+    !bend_dynamic_motion || all(x -> x >= 0.732, speed_rpm) ||
+        error("弯曲动态速度上限不能低于协议最小速度 0.732 RPM")
+    all(isfinite, (bend_motion_time_s, bend_speed_slew_rpm_s,
+                   bend_position_correction_s, bend_feedforward_gain)) &&
+        0.02 <= bend_motion_time_s <= 0.5 && bend_speed_slew_rpm_s > 0 &&
+        bend_position_correction_s > 0 && 0 <= bend_feedforward_gain <= 1 ||
+        error("弯曲动态运动参数无效：时间须为 0.02～0.5 s，速度变化率和校正时间须为正，前馈系数须为 0～1")
     all(x -> x > 0, kp) && all(x -> x >= 0, ki) && all(x -> x >= 0, kd) ||
         error("双段 PID 增益无效")
     approach_kp = approach_kp === nothing ? kp : approach_kp
@@ -1668,6 +1685,11 @@ function dual_imu_feedback!(sp, cal1, cal2;
         error("手动回位速度须在 0～113 RPM 内")
     1 <= axial_manual_range_pulse <= 1000 && 20 <= axial_manual_move_ms <= 5000 ||
         error("轴向手动范围或移动时间无效")
+    all(isfinite, (axial_lookahead_s, axial_catchup_s, axial_max_speed_deg_s,
+                   axial_acceleration_deg_s2)) &&
+        0.02 <= axial_lookahead_s <= 0.25 && axial_catchup_s > 0 &&
+        axial_max_speed_deg_s > 0 && axial_acceleration_deg_s2 > 0 ||
+        error("轴向动态参数无效：前视时间须为 0.02～0.25 s，校正时间、速度和加速度限制须为正")
     isfinite(imu_filter_tau_s) && imu_filter_tau_s >= 0 &&
         isfinite(imu_spike_margin_deg) && imu_spike_margin_deg > 0 &&
         isfinite(imu_max_rate_deg_s) && imu_max_rate_deg_s > 0 &&
@@ -1775,12 +1797,14 @@ function dual_imu_feedback!(sp, cal1, cal2;
             last_bend_command = zeros(Int, 2)
             position_available = falses(2)
             bend_command_warning = falses(2)
+            bend_motion = PCCBendMotion[]
             for i in 1:2
                 position = servo_position!(sp, cals[i].servo_id)
                 lower[i] <= position <= upper[i] || error("舵机 $(i) 已超出标定行程")
                 positions[i] = position
                 last_bend_command[i] = position
                 position_available[i] = true
+                push!(bend_motion, PCCBendMotion(position, time()))
             end
             filters = [IMUQuaternionFilter(), IMUQuaternionFilter()]
             previous_wrapped = fill(NaN, 2)
@@ -1794,6 +1818,8 @@ function dual_imu_feedback!(sp, cal1, cal2;
             last_home_mode = home_mode[]
             started = time()
             last_plot_time = -Inf
+            axial_motion = [PCCAxialMotion(pulse, started) for pulse in axial_pulses]
+            last_axial_update = started
             last_position_read = time()
             position_feedback_warning = false
             last_timing_report = started
@@ -1935,6 +1961,12 @@ function dual_imu_feedback!(sp, cal1, cal2;
                 end
                 previous_elapsed = elapsed
                 before_position_read = time()
+                if bend_dynamic_motion
+                    for i in 1:2
+                        predict_bend!(bend_motion[i], before_position_read, lower[i], upper[i],
+                            max_step_ticks[i]; correction_s=bend_position_correction_s)
+                    end
+                end
                 if time() - last_position_read >= position_query_interval_s
                     for i in 1:2
                         position = servo_position_or_nothing!(sp, cals[i].servo_id)
@@ -1943,8 +1975,15 @@ function dual_imu_feedback!(sp, cal1, cal2;
                             position_feedback_warning = true
                             plot.status[] = "舵机 $(cals[i].servo_id) 位置反馈超时；跳过该段弯曲指令并继续控制，正在重试"
                         else
+                            lower[i] <= position <= upper[i] ||
+                                error("第 $(i) 段编码器反馈超出标定行程")
                             positions[i] = position
                             position_available[i] = true
+                            if bend_dynamic_motion
+                                predict_bend!(bend_motion[i], time(), lower[i], upper[i],
+                                    max_step_ticks[i]; correction_s=bend_position_correction_s)
+                                correct_bend!(bend_motion[i], position)
+                            end
                         end
                     end
                     last_position_read = time()
@@ -1962,12 +2001,42 @@ function dual_imu_feedback!(sp, cal1, cal2;
                 active_ki = pcc_blend_gains(approach_ki, ki, blend)
                 active_kd = pcc_blend_gains(approach_kd, kd, blend)
                 results = Vector{Any}(undef, 2)
+                motion_commands = Vector{Any}(undef, 2)
+                # Include actual update spacing (including pauses/rejected frames),
+                # with a bound so a timeout cannot request a long extrapolation.
+                motion_horizon = clamp(max(bend_motion_time_s, 1.5*dt),
+                                       bend_motion_time_s, max(0.25, bend_motion_time_s))
+                reference_rate = circle_reference !== nothing && !home_mode[] &&
+                    hasproperty(sample, :bend_rate) ? sample.bend_rate : (0.0, 0.0)
                 for i in 1:2
                     if position_available[i]
+                        position_base = bend_dynamic_motion ?
+                            predict_bend!(bend_motion[i], time(), lower[i], upper[i],
+                                max_step_ticks[i]; correction_s=bend_position_correction_s) : positions[i]
                         results[i] = pid_position_step(errors[i], filtered_rate[i], dt,
-                            integrals[i], cals[i].deg_per_tick, positions[i], lower[i], upper[i],
+                            integrals[i], cals[i].deg_per_tick, position_base, lower[i], upper[i],
                             max_step_ticks[i], active_kp[i], active_ki[i], active_kd[i])
-                        integrals[i] = results[i].integral
+                        if bend_dynamic_motion
+                            # Local calibrated deg/tick approximation, not a full rope model.
+                            feedforward = bend_feedforward_gain * reference_rate[i] *
+                                motion_horizon / cals[i].deg_per_tick
+                            requested = results[i].target + feedforward
+                            cmd = bend_motion_command(bend_motion[i], requested, time();
+                                horizon_s=motion_horizon, max_rpm=speed_rpm[i],
+                                acceleration_rpm_s=bend_speed_slew_rpm_s,
+                                lower=lower[i], upper=upper[i], lead_ticks=max_step_ticks[i])
+                            motion_commands[i] = cmd
+                            speed_limited = abs(requested-position_base) >
+                                cmd.rpm*4096/60*motion_horizon + 1
+                            pushing = sign(errors[i]/cals[i].deg_per_tick) ==
+                                      sign(requested-position_base)
+                            # Freeze integration while travel/speed limits oppose correction.
+                            if !((cmd.limited || speed_limited) && pushing)
+                                integrals[i] = results[i].integral
+                            end
+                        else
+                            integrals[i] = results[i].integral
+                        end
                     else
                         results[i] = nothing
                     end
@@ -1979,11 +2048,13 @@ function dual_imu_feedback!(sp, cal1, cal2;
                 before_bend_send = time()
                 for i in 1:2
                     position_available[i] || continue
-                    target = results[i].target
-                    if target != last_bend_command[i] && state[] == running
+                    target = bend_dynamic_motion ? motion_commands[i].target : results[i].target
+                    command_rpm = bend_dynamic_motion ? motion_commands[i].rpm : speed_rpm[i]
+                    changed = bend_dynamic_motion ? motion_commands[i].send : target != last_bend_command[i]
+                    if changed && state[] == running
                         sent = lock(USB_WRITE_LOCK) do
                             state[] == running || return false
-                            send_line!(sp, "P,$(cals[i].servo_id),$(target),$(speed_rpm[i])")
+                            send_line!(sp, "P,$(cals[i].servo_id),$(target),$(command_rpm)")
                             true
                         end
                         sent || break
@@ -1999,6 +2070,11 @@ function dual_imu_feedback!(sp, cal1, cal2;
                             continue
                         end
                         last_bend_command[i] = target
+                        if bend_dynamic_motion
+                            predict_bend!(bend_motion[i], time(), lower[i], upper[i],
+                                max_step_ticks[i]; correction_s=bend_position_correction_s)
+                            commit_bend_command!(bend_motion[i], motion_commands[i], time())
+                        end
                         if bend_command_warning[i]
                             bend_command_warning[i] = false
                             all(x -> !x, bend_command_warning) &&
@@ -2008,15 +2084,42 @@ function dual_imu_feedback!(sp, cal1, cal2;
                 end
                 after_bend_send = time()
                 if circle_reference !== nothing && state[] == running
-                    sample = home_mode[] ? (bend=(0.0, 0.0), axial=(0.0, 0.0)) :
-                             circle_reference.at(elapsed)
+                    axial_now = time()
+                    axial_interval = max(0.0, axial_now-last_axial_update)
+                    last_axial_update = axial_now
+                    lookahead = clamp(max(axial_lookahead_s, 1.5*axial_interval),
+                                      axial_lookahead_s, 0.25)
+                    # Sample at command time; preceding queries may have blocked.
+                    axial_sample = home_mode[] ? (axial=(0.0, 0.0),) :
+                                   circle_reference.at(axial_now-started)
+                    future_sample = axial_dynamic_motion && !home_mode[] ?
+                        circle_reference.at(axial_now-started+lookahead) : axial_sample
                     for i in 1:2
-                        pulse = round(Int, 1500 + axial_signs[i] * sample.axial[i] * 2000 / 300)
+                        state[] == running || break
+                        pulse_float = 1500 + axial_signs[i] * axial_sample.axial[i] * 2000 / 300
+                        pulse = round(Int, pulse_float)
                         500 <= pulse <= 2500 || error("第 $(i) 段轴向目标超出 500～2500")
-                        if pulse != axial_pulses[i] && state[] == running
+                        if axial_dynamic_motion && !home_mode[]
+                            future = 1500 + axial_signs[i] * future_sample.axial[i] * 2000 / 300
+                            rate = hasproperty(axial_sample, :axial_rate) ?
+                                axial_signs[i]*axial_sample.axial_rate[i]*2000/300 :
+                                (future-pulse_float)/lookahead
+                            cmd = axial_motion_command(axial_motion[i], pulse_float, future,
+                                rate, time(); update_interval_s=axial_interval,
+                                catchup_s=axial_catchup_s, max_speed_deg_s=axial_max_speed_deg_s,
+                                acceleration_deg_s2=axial_acceleration_deg_s2)
+                            send_axial_motion!(sp, i, axial_motion[i], cmd)
+                            axial_pulses[i] = axial_motion[i].target
+                        elseif pulse != axial_pulses[i]
+                            sent_at = time()
+                            move_ms = home_mode[] ? max(1500, axial_manual_move_ms) : axial_manual_move_ms
+                            estimate = axial_position_estimate(axial_motion[i], sent_at)
                             axial_servo_position!(sp, i, pulse;
-                                move_ms=home_mode[] ? max(1500, axial_manual_move_ms) : axial_manual_move_ms,
+                                move_ms,
                                 timeout=0.5, verbose=false)
+                            commit_axial_command!(axial_motion[i],
+                                (target=pulse, move_ms, estimate,
+                                 velocity=(pulse-estimate)/(move_ms/1000)), sent_at)
                             axial_pulses[i] = pulse
                         end
                     end
@@ -2061,6 +2164,12 @@ function dual_imu_feedback!(sp, cal1, cal2;
                 if time() - last_timing_report >= 2.0
                     parts_ms = round.(1000 .* stage_time_sum ./ cycle_count; digits=1)
                     println("控制循环平均耗时=$(round(1000*cycle_time_sum/cycle_count; digits=1)) ms；IMU=$(parts_ms[1])，拟合/三维图=$(parts_ms[2])，位置查询=$(parts_ms[3])，PID/二维图=$(parts_ms[4])，弯曲指令=$(parts_ms[5])，轴向指令=$(parts_ms[6]) ms；样本数=$(cycle_count)；绘图间隔=$(plot_interval_s) s")
+                    if bend_dynamic_motion
+                        println("弯曲动态指令：速度上限=$(round.([m.rpm for m in bend_motion]; digits=2)) RPM；目标=$([m.target for m in bend_motion]) ticks；预测位置=$(round.([m.estimate for m in bend_motion]; digits=1)) ticks；最近反馈=$(positions) ticks")
+                    end
+                    if axial_dynamic_motion && circle_reference !== nothing && !home_mode[]
+                        println("轴向动态指令：插补速度=$(round.([m.velocity*300/2000 for m in axial_motion]; digits=2)) °/s；运动时间=$([m.move_ms for m in axial_motion]) ms；目标脉宽=$(axial_pulses)（指令估计，非实测）")
+                    end
                     cycle_count = 0
                     cycle_time_sum = 0.0
                     fill!(stage_time_sum, 0.0)
@@ -2496,6 +2605,15 @@ end
 # LSC-16 轴向位置舵机：第一段在通道 1，第二段在通道 2。
 # 500～2500 是控制板协议的脉宽指令范围，不保证安装后整段范围都可机械到达。
 # LSC-16 的 ACK 仅表示 ESP32 已发送指令；该协议不回传轴向舵机实际位置。
+function send_axial_motion!(sp, section::Integer, motion::PCCAxialMotion, command)
+    command.send || return false
+    sent_at = time()
+    axial_servo_position!(sp, section, command.target;
+        move_ms=command.move_ms, timeout=0.5, verbose=false)
+    commit_axial_command!(motion, command, sent_at)
+    true
+end
+
 function axial_servo_position!(sp, section::Integer, pulse::Integer;
                                move_ms::Integer=500, timeout::Real=1.0,
                                verbose::Bool=true)

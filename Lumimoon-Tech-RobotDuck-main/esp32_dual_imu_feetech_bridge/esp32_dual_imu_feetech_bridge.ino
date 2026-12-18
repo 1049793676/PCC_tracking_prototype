@@ -11,7 +11,8 @@
   Both IMUs: address 0x23, 100 kHz, quaternion at 0x16 (little-endian
   Float32 values in w,x,y,z order).
 
-  USB CDC to Julia: 115200 baud, newline-delimited ASCII.
+  USB CDC to Julia: binary IMU frames; newline-delimited ASCII commands/replies.
+  115200 is the USB CDC line setting, not its physical USB transfer rate.
   UART2 to Waveshare Bus Servo Adapter (A), 1 Mbps:
     ESP32 GPIO21 (TX) -> adapter TX
     ESP32 GPIO18 (RX) -> adapter RX
@@ -38,7 +39,10 @@
     A,<section>,<pulse>,<ms> -> LSC-16 axial position, section 1/2,
                                 pulse 500..2500, move time 20..5000 ms
 
-  IMU output: IMU,id,sequence,timestamp_us,qw,qx,qy,qz,norm
+  IMU output (32 bytes, little endian): A5 5A, version=1, type=1,
+    payload length=25, id:u8, sequence:u32, timestamp_us:u32,
+    qw,qx,qy,qz:f32, CRC16/CCITT-FALSE:u16 (over version through qz).
+  Set BINARY_IMU_OUTPUT=false below only for an old Julia client/serial monitor.
   Servo output: POS,id,ticks; command response: ACK,... or ERR,...
 
   FEETECH SCS/STS instruction packet: FF FF ID LENGTH INSTRUCTION PARAMS CHECKSUM.
@@ -47,8 +51,11 @@
 
 constexpr uint8_t IMU_ADDRESS = 0x23;
 constexpr uint8_t QUATERNION_REGISTER = 0x16;
+// The installed IMU was reported to support at most 100 kHz. ESP32 support
+// for 400 kHz alone does not establish that the sensor supports Fast Mode.
 constexpr uint32_t I2C_FREQUENCY = 100000;
 constexpr uint32_t SAMPLE_PERIOD_US = 10000;
+constexpr bool BINARY_IMU_OUTPUT = true;
 constexpr int IMU1_SDA_PIN = 8, IMU1_SCL_PIN = 9;
 constexpr int IMU2_SDA_PIN = 10, IMU2_SCL_PIN = 11;
 constexpr int SERVO_RX_PIN = 18, SERVO_TX_PIN = 21;
@@ -107,6 +114,38 @@ uint8_t readQuaternion(TwoWire &bus, float q[4]) {
   return 0;
 }
 
+uint16_t imuCrc16(const uint8_t *bytes, size_t count) {
+  uint16_t crc = 0xFFFF;
+  for (size_t i = 0; i < count; ++i) {
+    crc ^= static_cast<uint16_t>(bytes[i]) << 8;
+    for (uint8_t bit = 0; bit < 8; ++bit)
+      crc = (crc & 0x8000) ? static_cast<uint16_t>((crc << 1) ^ 0x1021)
+                           : static_cast<uint16_t>(crc << 1);
+  }
+  return crc;
+}
+
+void putImuU32(uint8_t *out, uint32_t value) {
+  for (uint8_t i = 0; i < 4; ++i) out[i] = static_cast<uint8_t>(value >> (8*i));
+}
+
+void encodeImuFrame(uint8_t frame[32], uint8_t id, uint32_t sequence,
+                    uint32_t timestampUs, const float q[4]) {
+  static_assert(sizeof(float) == 4, "32-bit float required");
+  frame[0] = 0xA5; frame[1] = 0x5A;
+  frame[2] = 1; frame[3] = 1; frame[4] = 25; frame[5] = id;
+  putImuU32(frame + 6, sequence);
+  putImuU32(frame + 10, timestampUs);
+  for (uint8_t i = 0; i < 4; ++i) {
+    uint32_t bits;
+    memcpy(&bits, &q[i], sizeof(bits));
+    putImuU32(frame + 14 + 4*i, bits);
+  }
+  const uint16_t crc = imuCrc16(frame + 2, 28);
+  frame[30] = static_cast<uint8_t>(crc);
+  frame[31] = static_cast<uint8_t>(crc >> 8);
+}
+
 void sampleAndPrint(TwoWire &bus, uint8_t id, ImuState &state, uint32_t timestampUs) {
   float q[4];
   uint8_t error = readQuaternion(bus, q);
@@ -118,6 +157,12 @@ void sampleAndPrint(TwoWire &bus, uint8_t id, ImuState &state, uint32_t timestam
   ++state.sequence;
   ++state.goodReads;
   state.lastError = 0;
+  if (BINARY_IMU_OUTPUT) {
+    uint8_t frame[32];
+    encodeImuFrame(frame, id, state.sequence, timestampUs, q);
+    Serial.write(frame, sizeof(frame));
+    return;
+  }
   float qnorm = sqrtf(q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]);
   Serial.printf("IMU,%u,%lu,%lu,%.7f,%.7f,%.7f,%.7f,%.7f\n", id,
       static_cast<unsigned long>(state.sequence), static_cast<unsigned long>(timestampUs),
@@ -184,6 +229,27 @@ bool writeRegister(uint8_t id, uint8_t address, const uint8_t *values, uint8_t c
   for (uint8_t i = 0; i < count; ++i) params[i+1] = values[i];
   uint8_t response[8], responseCount = 0;
   return servoExchange(id, FEETECH_WRITE, params, count + 1, response, responseCount);
+}
+
+// Tracking updates are high-rate and do not need a synchronous servo status
+// packet for every register write. The next position query remains the
+// independent feedback/health check. Setup and safety commands still use the
+// acknowledged writeRegister() path above.
+bool writeRegisterFireAndForget(uint8_t id, uint8_t address,
+                                const uint8_t *values, uint8_t count) {
+  uint8_t params[8];
+  if (count > sizeof(params) - 1) return false;
+  params[0] = address;
+  for (uint8_t i = 0; i < count; ++i) params[i + 1] = values[i];
+  uint8_t frame[16];
+  frame[0] = 0xFF; frame[1] = 0xFF; frame[2] = id;
+  frame[3] = static_cast<uint8_t>(count + 3); // params + instruction + checksum
+  frame[4] = FEETECH_WRITE;
+  for (uint8_t i = 0; i <= count; ++i) frame[5 + i] = params[i];
+  frame[6 + count] = checksum(frame + 2, count + 4);
+  while (ServoSerial.available()) ServoSerial.read();
+  const size_t frameLength = count + 7;
+  return ServoSerial.write(frame, frameLength) == frameLength;
 }
 
 bool readRegister(uint8_t id, uint8_t address, uint8_t count, uint8_t *values) {
@@ -343,9 +409,9 @@ void processCommand(char *line) {
     uint16_t magnitude = static_cast<uint16_t>(labs(target));
     uint16_t rawTarget = magnitude | (target < 0 ? 0x8000 : 0);
     uint8_t targetData[2] = {static_cast<uint8_t>(rawTarget & 0xFF), static_cast<uint8_t>((rawTarget >> 8) & 0xFF)};
-    if (!writeRegister(id, 0x2E, speedData, 2)) { Serial.printf("ERR,SPEED_WRITE,%u\n", id); return; }
-    if (!writeRegister(id, 0x2A, targetData, 2)) { Serial.printf("ERR,TARGET_WRITE,%u\n", id); return; }
-    Serial.printf("ACK,P,%u,%ld,%.2f\n", id, target, rpm);
+    if (!writeRegisterFireAndForget(id, 0x2E, speedData, 2)) { Serial.printf("ERR,SPEED_WRITE,%u\n", id); return; }
+    if (!writeRegisterFireAndForget(id, 0x2A, targetData, 2)) { Serial.printf("ERR,TARGET_WRITE,%u\n", id); return; }
+    Serial.printf("ACK,P,%u,%ld,%.2f,SENT\n", id, target, rpm);
     return;
   }
   Serial.println("ERR,UNKNOWN_COMMAND");
@@ -376,7 +442,8 @@ void setup() {
   ServoSerial.begin(SERVO_BAUD, SERIAL_8N1, SERVO_RX_PIN, SERVO_TX_PIN);
   AxialSerial.begin(AXIAL_BAUD, SERIAL_8N1, AXIAL_RX_PIN, AXIAL_TX_PIN);
   delay(500);
-  Serial.println("FEETECH_IMU_BRIDGE_READY,uart=1000000");
+  Serial.printf("FEETECH_IMU_BRIDGE_READY,uart=1000000,imu=%s\n",
+                BINARY_IMU_OUTPUT ? "BINARY_V1" : "ASCII");
   printScan();
 }
 

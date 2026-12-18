@@ -5,40 +5,15 @@ using LinearAlgebra, Printf, LibSerialPort
 
 module Bridge
 using LibSerialPort, LinearAlgebra
+include(joinpath(@__DIR__, "imu_wire_protocol.jl"))
 
 function decode!(buffer::Vector{UInt8}, bytes)
-    append!(buffer, bytes)
+    decoded, messages = IMUWireProtocol.decode!(buffer, bytes)
     records = Dict{Int,NamedTuple}()
-    messages = String[]
-    first = 1
-    for i in eachindex(buffer)
-        buffer[i] == 0x0a || continue
-        line = strip(String(copy(buffer[first:i-1])))
-        fields = split(line, ',')
-        if length(fields) == 9 && fields[1] == "IMU"
-            try
-                id = parse(Int, fields[2])
-                seq = parse(UInt32, fields[3])
-                stamp = parse(UInt32, fields[4])
-                q = parse.(Float64, fields[5:8])
-                reported_norm = parse(Float64, fields[9])
-                if id in (1, 2) && all(isfinite, q) && isfinite(reported_norm) &&
-                   0.5 <= norm(q) <= 1.5
-                    records[id] = (; id, seq, stamp, R=quat_rotation(q),
-                                     q=q ./ norm(q), reported_norm)
-                else
-                    push!(messages, line)
-                end
-            catch
-                push!(messages, line)
-            end
-        elseif !isempty(line)
-            push!(messages, line)
-        end
-        first = i + 1
+    for (id, r) in decoded
+        records[id] = (; id, seq=r.sequence, stamp=r.timestamp_us,
+                         R=quat_rotation(r.q), q=r.q, reported_norm=r.reported_norm)
     end
-    first > 1 && deleteat!(buffer, 1:first-1)
-    length(buffer) > 8192 && empty!(buffer)
     records, messages
 end
 
