@@ -23,8 +23,8 @@ manual_fit = pcc_imu_manual_fit_test!(controller)
 # 第一段：弯曲电机 1 / IMU1；第二段：弯曲电机 2 / IMU2。
 # 标定会点动弯曲电机。启动圆轨迹前先运行这两行。
 # 标定点动及回程速度 20 RPM；每程至少允许 10 s，低速大行程会自动延长。
-first_calibration = calibrate_imu_servo!(controller; servo_id=1, imu_id=1, speed_rpm=50.0, move_timeout_s=20.0)
-second_calibration = calibrate_imu_servo!(controller; servo_id=2, imu_id=2, relative_to_imu_id=1, speed_rpm=50.0, move_timeout_s=20.0)
+first_calibration = calibrate_imu_servo!(controller; servo_id=1, imu_id=1, speed_rpm=1.0, move_timeout_s=20.0)
+second_calibration = calibrate_imu_servo!(controller; servo_id=2, imu_id=2, relative_to_imu_id=1, speed_rpm=3.0, move_timeout_s=20.0)
 
 # 双段固定角度反馈，仅控制两台弯曲电机；轴向关节保持固定。
 dual_tracking = dual_imu_feedback!(controller, first_calibration, second_calibration; first_target_deg=0.0, second_target_deg=0.0, speed_rpm=(100.0, 20.0), max_step_ticks=(800, 800), max_excursion_ticks=7*TICKS_PER_TURN, kp=(0.1, 0.08), ki=(0.001, 0.001), kd=(0.001, 0.001), loop_pause=0.02, assume_axial_fixed=true)
@@ -47,11 +47,11 @@ circle_reference = make_circle_reference(bend_sides=(-1, -1), wave_height_mm=15.
 # axial_max_speed_deg_s=60.0，axial_acceleration_deg_s2=180.0。
 # 日志会显示两段轴向插补速度及每条指令时间（不是实测速度）。
 # axial_manual_move_ms 仅用于手动/回中及 axial_dynamic_motion=false 的旧模式。
-circle_tracking = pcc_circle_feedback!(controller, first_calibration, second_calibration; circle_reference, axial_signs=(1, 1), speed_rpm=(100.0, 100.0), max_step_ticks=(800, 800), max_excursion_ticks=7*TICKS_PER_TURN, kp=(0.26, 0.25), ki=(0.015, 0.015), kd=(0.003, 0.003), approach_kp=(0.18, 0.2), approach_ki=(0.008, 0.008), approach_kd=(0.003, 0.003), gain_blend_s=1.0, loop_pause=0.001, axial_manual_move_ms=150, axial_acceleration_deg_s2=120.0)
+circle_tracking = pcc_circle_feedback!(controller, first_calibration, second_calibration; circle_reference, axial_signs=(1, 1), speed_rpm=(30.0, 50.0), max_step_ticks=(300, 500), max_excursion_ticks=7*TICKS_PER_TURN, kp=(0.2, 0.2), ki=(0.01, 0.01), kd=(0.003, 0.003), approach_kp=(0.18, 0.2), approach_ki=(0.008, 0.008), approach_kd=(0.003, 0.003), gain_blend_s=0.8, loop_pause=0.001, axial_manual_move_ms=50, axial_acceleration_deg_s2=20.0)
 
 # 离线绘图版本：轨迹跟踪时只采样与控制，结束后在同一窗口一次性绘制结果。
 # 与上面的实时版本二选一，不要同时启动两个窗口。
-offline_circle_tracking = pcc_circle_feedback_offline!(controller, first_calibration, second_calibration; circle_reference, axial_signs=(1, 1), speed_rpm=(20.0, 20.0), max_step_ticks=(100, 100), max_excursion_ticks=7*TICKS_PER_TURN, kp=(0.22, 0.18), ki=(0.01, 0.008), kd=(0.005, 0.003), loop_pause=0.02)
+offline_circle_tracking = pcc_circle_feedback_offline!(controller, first_calibration, second_calibration; circle_reference, axial_signs=(1, 1), speed_rpm=(30.0, 50.0), max_step_ticks=(300, 500), max_excursion_ticks=7*TICKS_PER_TURN, kp=(0.2, 0.2), ki=(0.01, 0.01), kd=(0.003, 0.003), approach_kp=(0.18, 0.2), approach_ki=(0.008, 0.008), approach_kd=(0.003, 0.003), gain_blend_s=0.8, loop_pause=0.001, axial_manual_move_ms=50, axial_acceleration_deg_s2=20.0)
 
 # 测试结束后关闭 ESP32 USB 串口。
 close(controller)

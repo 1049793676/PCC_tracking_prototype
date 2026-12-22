@@ -72,6 +72,7 @@ function drain_serial!(sp)
     nothing
 end
 
+
 function poll_lines!(sp)
     incoming = LibSerialPort.nonblocking_read(sp)
     records, messages = IMUWireProtocol.decode!(RX_BUFFER, incoming)
@@ -448,7 +449,7 @@ end
 # 拟合角的单帧突变先隔离；只有相近的下一帧再次出现才承认真实快速运动。
 function accept_fit_sample!(pending::Base.RefValue, previous::AbstractVector,
                             candidate::AbstractVector;
-                            jump_deg::Real=12.0, confirm_deg::Real=5.0)
+                            jump_deg::Real=2.0, confirm_deg::Real=1.5)
     all(isfinite, candidate) || error("IMU 姿态拟合包含无效角度")
     if maximum(abs.(candidate .- previous)) <= jump_deg
         pending[] = nothing
@@ -1610,7 +1611,7 @@ function dual_imu_feedback!(sp, cal1, cal2;
                             speed_rpm=(20.0, 20.0),
                             bend_dynamic_motion::Bool=true,
                             bend_motion_time_s::Real=0.10,
-                            bend_speed_slew_rpm_s::Real=150.0,
+                            bend_speed_slew_rpm_s::Real=60.0,
                             bend_position_correction_s::Real=0.15,
                             bend_feedforward_gain::Real=1.0,
                             kp=(0.8, 0.8), ki=(0.03, 0.03), kd=(0.08, 0.08),
@@ -1837,6 +1838,29 @@ function dual_imu_feedback!(sp, cal1, cal2;
                 plot.update_axial(0.0, axial_pulses)
             while state[] == running
                 cycle_started = time()
+                # Position commands are fire-and-forget. Drain their replies
+                # at the beginning of each cycle so ACK traffic never blocks
+                # the control update. Errors are reported and the next cycle
+                # sends the latest target again.
+                poll_lines!(sp)
+                if !isempty(PENDING_LINES)
+                    retained = String[]
+                    for line in PENDING_LINES
+                        if startswith(line, "ACK,P,")
+                            continue
+                        elseif startswith(line, "ERR,")
+                            bend_command_warning .= true
+                            # Force the latest targets to be retransmitted on
+                            # the next cycle after a rejected write.
+                            last_bend_command .= typemin(Int)
+                            plot.status[] = "后台收到舵机回复：$(line)，继续控制并重试"
+                        else
+                            push!(retained, line)
+                        end
+                    end
+                    empty!(PENDING_LINES)
+                    append!(PENDING_LINES, retained)
+                end
                 pair = fresh_imu_pair!(sp)
                 state[] == running || break
                 stamp = time()
@@ -2058,27 +2082,11 @@ function dual_imu_feedback!(sp, cal1, cal2;
                             true
                         end
                         sent || break
-                        ack = wait_line!(sp, x -> startswith(x, "ACK,P,$(cals[i].servo_id),") ||
-                                                  startswith(x, "ERR,"); timeout=0.3)
-                        if !startswith(ack, "ACK,P,")
-                            recoverable = ack in ("ERR,SPEED_WRITE,$(cals[i].servo_id)",
-                                                  "ERR,TARGET_WRITE,$(cals[i].servo_id)",
-                                                  "ERR,SERVO_TIMEOUT,$(cals[i].servo_id)")
-                            recoverable || error("第 $(i) 段位置指令失败：$(ack)")
-                            bend_command_warning[i] = true
-                            plot.status[] = "第 $(i) 段弯曲指令暂未被舵机确认（$(ack)）；继续运行并在后续控制周期重试"
-                            continue
-                        end
                         last_bend_command[i] = target
                         if bend_dynamic_motion
                             predict_bend!(bend_motion[i], time(), lower[i], upper[i],
                                 max_step_ticks[i]; correction_s=bend_position_correction_s)
                             commit_bend_command!(bend_motion[i], motion_commands[i], time())
-                        end
-                        if bend_command_warning[i]
-                            bend_command_warning[i] = false
-                            all(x -> !x, bend_command_warning) &&
-                                (plot.status[] = "弯曲舵机指令通信已恢复")
                         end
                     end
                 end

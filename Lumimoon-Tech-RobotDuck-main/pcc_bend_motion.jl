@@ -61,8 +61,10 @@ end
 function commit_bend_command!(s::PCCBendMotion, command, now::Real)
     # Call only once the bridge accepted the write; not proof of servo arrival.
     s.target = command.target
-    s.rpm = command.rpm
+    # Some transports acknowledge only the accepted target. Preserve the
+    # current motion state when optional fields are absent.
+    hasproperty(command, :rpm) && (s.rpm = command.rpm)
     s.sent_at = Float64(now)
-    s.direction = command.direction
+    hasproperty(command, :direction) && (s.direction = command.direction)
     nothing
 end
